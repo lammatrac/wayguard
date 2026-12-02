@@ -1204,10 +1204,91 @@ def test_starter_policy_is_valid_and_keeps_v1_limits() -> None:
     found = {aid: a for s in p.servers.values() for aid, a in s.actions.items()}
     for aid, cap in V1_CAPS.items():
         assert found[aid].max_output_bytes == cap and found[aid].timeout_seconds == 20
-    w = found["docker_logs_window"]
-    assert w.max_output_bytes == 262144
-    assert w.parameters["since"].values == ("60m", "50m", "40m", "30m", "20m", "10m")
+    for aid in ("docker_logs_window", "service_journal_range", "journal_errors_range"):
+        assert found[aid].max_output_bytes == 262144, aid
     assert all(not s.enabled for s in p.servers.values())
+
+
+def _starter_enabled() -> policy.Policy:
+    d = json.loads(STARTER.read_bytes())
+    d["projects"]["example-wordpress"]["enabled"] = True
+    return parse_policy(json.dumps(d).encode())
+
+
+def test_starter_journal_range_actions_pass_since_until_to_journalctl() -> None:
+    p = _starter_enabled()
+    acts = p.servers["example-wordpress"].actions
+    assert acts["service_journal_range"].executable == "/usr/bin/journalctl"
+    assert list(acts["service_journal_range"].args) == [
+        "--no-pager", "-o", "short-iso", "-u", "{unit}",
+        "--since", "{since}", "--until", "{until}",
+    ]  # fmt: skip
+    assert list(acts["journal_errors_range"].args) == [
+        "--no-pager", "-o", "short-iso", "-p", "err",
+        "--since", "{since}", "--until", "{until}",
+    ]  # fmt: skip
+
+
+JOURNAL_OK = [
+    "2026-12-01", "2026-12-01 08:30", "2026-12-01 08:30:15", "2026-12-01 08:30:15 UTC",
+    "2026-12-01 UTC", "90min ago", "3h ago", "2d ago", "now",
+]  # fmt: skip
+JOURNAL_BAD = [
+    "-1h", "1 hour ago", "90m ago", "0h ago", "2026-12-01T08:30", "2026-12-01 08:30 CET",
+    "yesterday; ls", "--all", "now\n", "１２h ago", "99999h ago", "",
+]  # fmt: skip
+DOCKER_OK = [
+    "2026-12-01T08:30", "2026-12-01T08:30:15", "2026-12-01T08:30:15Z", "90m", "3h", "0s",
+    "60m", "50m", "40m", "30m", "20m", "10m",
+]  # fmt: skip
+DOCKER_BAD = [
+    "2026-12-01 08:30", "2026-12-01", "-3h", "3d", "1h30m", "99999h", "3h ago", "--follow", "",
+]  # fmt: skip
+
+
+def _check(action: str, since: str, until: str = "now") -> None:
+    from wayguard.validation import validate_request
+
+    params: dict[str, Any] = {"since": since, "until": until}
+    if action == "service_journal_range":
+        params["unit"] = "nginx"
+    if action == "docker_logs_window":
+        params["container"] = "app"
+        if until == "now":
+            params["until"] = "0s"
+    validate_request(
+        _starter_enabled(),
+        {"server_id": "example-wordpress", "action_id": action, "parameters": params},
+    )
+
+
+@pytest.mark.parametrize("value", JOURNAL_OK)
+@pytest.mark.parametrize("action", ["service_journal_range", "journal_errors_range"])
+def test_journal_time_accepts(action: str, value: str) -> None:
+    _check(action, value)
+    _check(action, "2026-01-01", value)
+
+
+@pytest.mark.parametrize("value", JOURNAL_BAD)
+def test_journal_time_rejects(value: str) -> None:
+    from wayguard.validation import RequestDenied
+
+    with pytest.raises(RequestDenied):
+        _check("journal_errors_range", value)
+
+
+@pytest.mark.parametrize("value", DOCKER_OK)
+def test_docker_time_accepts(value: str) -> None:
+    _check("docker_logs_window", value)
+    _check("docker_logs_window", "2026-01-01T00:00", value)
+
+
+@pytest.mark.parametrize("value", DOCKER_BAD)
+def test_docker_time_rejects(value: str) -> None:
+    from wayguard.validation import RequestDenied
+
+    with pytest.raises(RequestDenied):
+        _check("docker_logs_window", value)
 
 
 # The v1 starter (commit 49bd344), kept verbatim so the v2 rewrite stays pinned to it.
@@ -1231,7 +1312,9 @@ def test_starter_expands_to_v1_commands() -> None:
             # an action that several projects share must expand identically in each
             assert found.setdefault(aid, a) == a
     assert set(v1) <= set(found)
-    assert set(found) - set(v1) == {"docker_logs_window"}
+    assert set(found) - set(v1) == {
+        "docker_logs_window", "service_journal_range", "journal_errors_range",
+    }  # fmt: skip
     for aid, raw in v1.items():
         a = found[aid]
         assert a.executable == raw["executable"], aid

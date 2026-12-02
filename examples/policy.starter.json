@@ -35,27 +35,15 @@
         "6h"
       ]
     },
-    "slice_since": {
-      "type": "enum",
-      "values": [
-        "60m",
-        "50m",
-        "40m",
-        "30m",
-        "20m",
-        "10m"
-      ]
+    "journal_time": {
+      "type": "string",
+      "max_length": 32,
+      "pattern": "[0-9]{4}-[0-9]{2}-[0-9]{2}( [0-9]{2}:[0-9]{2}(:[0-9]{2})?)?( UTC)?|[1-9][0-9]{0,3}(min|h|d) ago|now"
     },
-    "slice_until": {
-      "type": "enum",
-      "values": [
-        "50m",
-        "40m",
-        "30m",
-        "20m",
-        "10m",
-        "0s"
-      ]
+    "docker_time": {
+      "type": "string",
+      "max_length": 32,
+      "pattern": "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(:[0-9]{2})?Z?|(0|[1-9][0-9]{0,3})[smh]"
     }
   },
   "templates": {
@@ -103,6 +91,31 @@
             "lines": "lines"
           }
         },
+        "service_journal_range": {
+          "description": "Journal lines for one web service between two times: absolute 'YYYY-MM-DD[ HH:MM[:SS]][ UTC]' (server local time unless UTC) or relative '90min ago', '3h ago', '2d ago', 'now'. Output starts at 'since' and is capped; narrow the range to read further",
+          "risk": "read-only",
+          "executable": "/usr/bin/journalctl",
+          "args": [
+            "--no-pager",
+            "-o",
+            "short-iso",
+            "-u",
+            "{unit}",
+            "--since",
+            "{since}",
+            "--until",
+            "{until}"
+          ],
+          "parameters": {
+            "unit": {
+              "type": "enum",
+              "values": "$service_units"
+            },
+            "since": "journal_time",
+            "until": "journal_time"
+          },
+          "max_output_bytes": 262144
+        },
         "docker_ps": {
           "description": "List all containers with status and exit codes (restart loops, 'Exited (137)' = killed/OOM)",
           "risk": "read-only",
@@ -142,6 +155,27 @@
             "window": "journal_window",
             "lines": "lines"
           }
+        },
+        "journal_errors_range": {
+          "description": "Error-priority journal lines from all services between two times (same time formats as service_journal_range). Output starts at 'since' and is capped; narrow the range to read further",
+          "risk": "read-only",
+          "executable": "/usr/bin/journalctl",
+          "args": [
+            "--no-pager",
+            "-o",
+            "short-iso",
+            "-p",
+            "err",
+            "--since",
+            "{since}",
+            "--until",
+            "{until}"
+          ],
+          "parameters": {
+            "since": "journal_time",
+            "until": "journal_time"
+          },
+          "max_output_bytes": 262144
         },
         "kernel_oom_events": {
           "description": "Kernel journal lines mentioning the OOM killer since today",
@@ -532,7 +566,7 @@
           }
         },
         "docker_logs_window": {
-          "description": "Log lines of one container between two points in the past (a slice of up to 60 minutes), with timestamps",
+          "description": "Log lines of one container between two times, with timestamps: absolute 'YYYY-MM-DDTHH:MM[:SS][Z]' (Z = UTC, otherwise server local time) or relative '90m', '3h', '0s' (= now). Output starts at 'since' and is capped; narrow the range to read further",
           "risk": "read-only",
           "executable": "/usr/bin/docker",
           "args": [
@@ -545,8 +579,8 @@
             "{container}"
           ],
           "parameters": {
-            "since": "slice_since",
-            "until": "slice_until",
+            "since": "docker_time",
+            "until": "docker_time",
             "container": {
               "type": "enum",
               "values": "$containers"
