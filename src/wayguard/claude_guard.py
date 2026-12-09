@@ -269,16 +269,40 @@ def check_command(command: str) -> str | None:
     return _human_only_reason(command) or _scan(command, 0)
 
 
+def _same_or_inside(path: Path, directory: Path) -> bool:
+    """``path`` is ``directory`` or inside it, by spelling or by file identity.
+
+    Identity (st_dev, st_ino) catches another spelling of an existing directory, e.g. a
+    different case on a case-insensitive volume (macOS, Windows drives under WSL).
+    """
+    if path == directory or directory in path.parents:
+        return True
+    try:
+        want = os.stat(directory)
+    except OSError:
+        return False
+    for a in (path, *path.parents):
+        try:
+            st = os.stat(a)
+        except OSError:
+            continue
+        if (st.st_dev, st.st_ino) == (want.st_dev, want.st_ino):
+            return True
+    return False
+
+
 def _is_protected_path(raw: str) -> bool:
     p = Path(os.path.expanduser(raw))
     candidates = {Path(os.path.abspath(p)), p.resolve()}  # lexical and symlink-resolved
     dirs = [config.default_root(), config.SYSTEM_POLICY_PATH.parent, Path("/etc/wayguard")]
     dirs = [Path(os.path.abspath(d)) for d in dirs] + [d.resolve() for d in dirs]
+    settings_dir = claude_dir().resolve()
     for c in candidates:
-        if any(c == d or d in c.parents for d in dirs):
+        if any(_same_or_inside(c, d) for d in dirs):
             return True
-        if c.name in SETTINGS_NAMES and (c.parent.name == ".claude"
-                                         or c.parent == claude_dir().resolve()):  # fmt: skip
+        if c.name.casefold() in SETTINGS_NAMES and (
+            c.parent.name.casefold() == ".claude" or _same_or_inside(c.parent, settings_dir)
+        ):
             return True
     return False
 
@@ -351,7 +375,9 @@ def settings_path() -> Path:
 
 
 def hook_command() -> str:
-    return f"{shlex.quote(sys.executable)} -m {HOOK_MARKER}"
+    # -I (isolated): the cwd is not put on sys.path and PYTHON* env vars are ignored, so a
+    # `wayguard/` folder in whatever project Claude Code runs in cannot replace this hook.
+    return f"{shlex.quote(sys.executable)} -I -m {HOOK_MARKER}"
 
 
 def _is_ours(hook: Any) -> bool:

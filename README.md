@@ -875,6 +875,42 @@ MCP registration does **not** block an agent's built-in terminal tool from execu
 - Do not give the agent an unrestricted production SSH key and rely only on an instruction in `CLAUDE.md`, `AGENTS.md`, or another prompt file. Prompt instructions are not enforcement.
 - For stronger assurance, use a dedicated key restricted by the remote server to an administrator-maintained gateway that supports only the reviewed diagnostic actions.
 
+### Root-owned install
+
+A `uv tool install` lives under `~/.local`, so any process running as you (an AI agent included) can change WayGuard's code, and with it the MCP server and the Claude Code hook. Install it where only root can write, using the system Python (`/usr/bin/python3`, 3.11+) and the hash-pinned `requirements-build.txt` / `requirements-system.txt` (exported from `uv.lock`; regenerate both when `uv.lock` changes).
+
+Close every Claude Code or other agent session first: an agent running as you could otherwise change files between these steps, or your shell startup files. Root never runs `git` on a repository you own (git config can run programs); it only extracts a `git archive` of the exact commit on the remote.
+
+```bash
+cd ~/projects/labs/wayguard                     # your clone
+REV=$(git ls-remote origin refs/heads/main | cut -f1); echo "installing $REV"
+git fetch --quiet origin && git cat-file -e "$REV^{commit}"   # the commit is present locally
+TMP=$(mktemp -d)
+git archive --format=tar "$REV" > "$TMP/src.tar"
+sudo install -d -o root -g root -m 0755 /opt/wayguard /opt/wayguard/src
+sudo tar -x --no-same-owner -C /opt/wayguard/src -f "$TMP/src.tar"
+rm -rf "$TMP"
+sudo /usr/bin/python3 -m venv /opt/wayguard/venv
+sudo /opt/wayguard/venv/bin/pip install --disable-pip-version-check --require-hashes -r /opt/wayguard/src/requirements-build.txt
+sudo /opt/wayguard/venv/bin/pip install --disable-pip-version-check --require-hashes -r /opt/wayguard/src/requirements-system.txt
+sudo /opt/wayguard/venv/bin/pip install --disable-pip-version-check --no-deps --no-build-isolation --no-index /opt/wayguard/src
+sudo ln -sf /opt/wayguard/venv/bin/wayguard-mcp /usr/local/bin/wayguard-mcp
+```
+
+Then switch over (as yourself), using absolute paths so nothing earlier on `PATH` can stand in:
+
+```bash
+claude mcp remove wayguard -s user
+claude mcp add --scope user wayguard -- /opt/wayguard/venv/bin/wayguard-mcp serve
+/opt/wayguard/venv/bin/wayguard-mcp claude-guard install   # the hook now runs /opt/wayguard/venv/bin/python -I
+uv tool uninstall wayguard-mcp                              # remove the user-writable copy
+hash -r
+/opt/wayguard/venv/bin/wayguard-mcp policy install-system   # if not done yet
+/opt/wayguard/venv/bin/wayguard-mcp doctor                  # no "WARN install" / "WARN policy owner"
+```
+
+To upgrade, repeat the first block with the new commit after `sudo rm -rf /opt/wayguard/src /opt/wayguard/venv`. Limits: Claude Code's own MCP registration (`~/.claude.json`) and your shell files stay user-writable, so a same-user agent could still point Claude Code at something else; restricting the SSH key on the server side remains the boundary for remote access (see above).
+
 Do not configure WayGuard MCP as a remote HTTP server to solve client policy differences. Local stdio keeps the service limited to the host process and avoids creating a network-accessible management endpoint in v1.
 
 ## 3.11 Troubleshooting

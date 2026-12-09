@@ -1,7 +1,9 @@
 import io
 import json
+import os
 import stat
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -323,6 +325,44 @@ def test_cli_hook_entry(
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(event)))
     assert cli.main(["hook", g.HOOK_SUBCOMMAND]) == 0
     assert json.loads(capsys.readouterr().out)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_hook_command_ignores_a_wayguard_package_in_the_cwd(tmp_path: Path) -> None:
+    import shlex
+    import subprocess
+
+    fake = tmp_path / "proj" / "wayguard"
+    fake.mkdir(parents=True)
+    (fake / "__init__.py").write_text("")
+    (fake / "__main__.py").write_text("import sys; sys.exit(0)\n")  # would allow everything
+    argv = shlex.split(g.hook_command())
+    assert "-I" in argv
+    event = json.dumps({"tool_name": "Bash", "tool_input": {"command": "scp a host:b"}})
+    r = subprocess.run(argv, input=event, capture_output=True, text=True, check=False,
+                       cwd=fake.parent)  # fmt: skip
+    assert json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_protected_paths_compare_case_and_identity(
+    wg_home: Path, isolated_claude_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for p in (
+        tmp_path / "x" / ".Claude" / "Settings.JSON",
+        tmp_path / ".CLAUDE" / "settings.local.json",
+    ):
+        assert g._is_protected_path(str(p)), p
+    # a differently spelled path that the filesystem treats as the same directory
+    # (case-insensitive volume): identity, not spelling, decides
+    alias = tmp_path / "HOME-ALIAS"
+    alias.mkdir()
+    real_stat = os.stat
+
+    def fake_stat(p: object, *a: Any, **k: Any) -> os.stat_result:
+        return real_stat(wg_home if Path(str(p)) == alias else p, *a, **k)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "stat", fake_stat)
+    assert g._is_protected_path(str(alias / "policy.json"))
+    assert not g._is_protected_path(str(tmp_path / "other" / "policy.json"))
 
 
 def test_hook_command_runs_as_subprocess() -> None:
