@@ -163,6 +163,28 @@ def settings(isolated_claude_dir: Path) -> Path:
     return isolated_claude_dir / "settings.json"
 
 
+def test_install_refuses_a_hook_that_does_not_deny(
+    isolated_claude_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # e.g. a --user install: under -I the hook cannot import wayguard and would fail open
+    monkeypatch.setattr(
+        g, "hook_command", lambda: "/usr/bin/python3 -I -c 'import sys; sys.exit(1)'"
+    )
+    p = settings(isolated_claude_dir)
+    with pytest.raises(g.GuardConfigError, match="hook"):
+        g.install(p)
+    assert not p.exists()
+
+
+def test_protected_dir_that_does_not_exist_is_matched_case_insensitively(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    missing = tmp_path / "Sys" / "WG"
+    monkeypatch.setattr(g.config, "SYSTEM_POLICY_PATH", missing / "policy.json")
+    assert g._is_protected_path(str(tmp_path / "sys" / "wg" / "policy.json"))
+    assert not g._is_protected_path(str(tmp_path / "sys" / "wgx" / "policy.json"))
+
+
 def test_install_creates_settings(isolated_claude_dir: Path) -> None:
     p = settings(isolated_claude_dir)
     res = g.install(p)

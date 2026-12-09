@@ -23,6 +23,7 @@ import pwd
 import re
 import shlex
 import stat
+import subprocess
 import sys
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -277,6 +278,12 @@ def _same_or_inside(path: Path, directory: Path) -> bool:
     """
     if path == directory or directory in path.parents:
         return True
+    # Case-folded spelling too, so a directory that does not exist yet (no inode to compare)
+    # is still matched on case-insensitive volumes. On case-sensitive ones this only blocks
+    # more, never less.
+    folded = str(directory).casefold()
+    if any(str(a).casefold() == folded for a in (path, *path.parents)):
+        return True
     try:
         want = os.stat(directory)
     except OSError:
@@ -440,8 +447,35 @@ class Change:
     backup: Path | None
 
 
+def _verify_hook() -> None:
+    """Run the exact hook command on a sample ssh call; it must answer "deny".
+
+    Claude Code treats a hook that crashes (exit code other than 0 or 2) as a non-blocking
+    error and runs the command anyway, so a hook that cannot import WayGuard (for example
+    a ``pip install --user`` copy, invisible under ``-I``) would fail open. Never write one.
+    """
+    event = json.dumps({"tool_name": "Bash", "tool_input": {"command": "ssh wayguard-probe"}})
+    try:
+        r = subprocess.run(shlex.split(hook_command()), input=event, capture_output=True,
+                           text=True, timeout=HOOK_TIMEOUT_SECONDS, check=False)  # fmt: skip
+        ok = r.returncode == 0 and (
+            json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+        )
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        ok = False
+    if not ok:
+        raise GuardConfigError(
+            "the hook command does not work from this install (it did not deny a test ssh "
+            "call); install WayGuard in a virtual environment and run install from there"
+        )
+
+
 def install(path: Path) -> Change:
-    """Register the hook and deny rules (idempotent; refreshes a stale hook path)."""
+    """Register the hook and deny rules (idempotent; refreshes a stale hook path).
+
+    The hook command is tested first; nothing is written if it would not deny.
+    """
+    _verify_hook()
     before = _read(path)
     after = json.loads(json.dumps(before))
     deny = _section(_section(after, "permissions", dict), "deny", list)
