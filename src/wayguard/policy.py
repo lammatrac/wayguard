@@ -869,7 +869,7 @@ def parse_policy(data: bytes, path: Path | None = None) -> Policy:
 
 def load_policy(root: Path) -> Policy:
     """Check permissions (PolicyPermissionError), read, validate (PolicyInvalidError)."""
-    resolved = config.check_policy_file(config.policy_path(root), root)
+    resolved = config.policy_file(root)
     try:
         data = resolved.read_bytes()
     except OSError:

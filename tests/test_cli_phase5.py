@@ -1,14 +1,16 @@
 import io
 import json
 import stat
+import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from tests.conftest import write_system
 from tests.test_policy import dump, good
-from wayguard import audit, cli, config, proposals
+from wayguard import audit, cli, config, privileged, proposals
 from wayguard import policy as policy_mod
 
 
@@ -319,3 +321,153 @@ def test_approve_requires_one_target(root: Path, approve_env: tuple[str, Path, b
         cli.main(["proposals", "approve", pid, "--project", "prod", "--host", "prod-host",
                   "--action-id", "disk", "--action", "{}"])  # fmt: skip
     assert e.value.code == 2
+
+
+# ------------------------------------------------------------- system (root-owned) policy
+
+
+@pytest.fixture
+def sudo_calls(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    """Run privileged argv without sudo; the test user stands in for root."""
+    calls: list[list[str]] = []
+
+    def fake(
+        argv: list[str], *, stdin: bytes | None = None, capture: bool = False
+    ) -> tuple[int, bytes]:
+        calls.append(argv)
+        assert argv[0].endswith("/sudo") and argv[1].startswith("/")  # absolute system tools
+        out: list[str] = []
+        skip = False
+        for a in argv[1:]:
+            if skip:
+                skip = False
+            elif a in ("-o", "-g"):
+                skip = True
+            else:
+                out.append(a)
+        r = subprocess.run(out, input=stdin, stdout=subprocess.PIPE if capture else
+                           subprocess.DEVNULL, check=False)  # fmt: skip
+        return r.returncode, r.stdout or b""
+
+    monkeypatch.setattr(privileged, "_run", fake)
+    return calls
+
+
+def test_approve_writes_system_policy_through_sudo(
+    root: Path, system_policy: Path, sudo_calls: list[list[str]],
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:  # fmt: skip
+    write_system(system_policy, dump(good()))
+    old = system_policy.read_bytes()
+    pid = mk(root)
+    monkeypatch.setattr("sys.stdin", FakeTTY("y\n"))
+    assert approve(pid) == cli.EXIT_OK
+    assert "sudo" in capsys.readouterr().out
+    assert "disk" in policy_mod.parse_policy(system_policy.read_bytes()).servers["prod"].actions
+    assert stat.S_IMODE(system_policy.stat().st_mode) == 0o644
+    [bak] = system_policy.parent.glob("policy.json.bak-*")
+    assert bak.read_bytes() == old
+    assert not (system_policy.parent / ".policy.json.new").exists()
+    assert not config.policy_path(root).exists()  # no user policy was written
+    assert proposals.get_proposal(root, pid)["status"] == "done"
+    assert sudo_calls and all(c[0].endswith("/sudo") for c in sudo_calls)
+    # root never reads or writes a path the user controls (no symlink swap possible):
+    # every path argument is a system tool, /dev/null, or inside the root-owned dir
+    for call in sudo_calls:
+        for a in call[1:]:
+            if a.startswith("/"):
+                assert (a.startswith(("/usr/bin/", "/bin/")) or a == "/dev/null"
+                        or Path(a).parent == system_policy.parent), call  # fmt: skip
+
+
+def test_approve_system_policy_sudo_failure_changes_nothing(
+    root: Path, system_policy: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:  # fmt: skip
+    write_system(system_policy, dump(good()))
+    old = system_policy.read_bytes()
+    pid = mk(root)
+    monkeypatch.setattr(privileged, "_run", lambda argv, **kw: (1, b""))
+    monkeypatch.setattr("sys.stdin", FakeTTY("y\n"))
+    assert approve(pid) == cli.EXIT_OPERATIONAL
+    assert "not changed" in capsys.readouterr().err
+    assert system_policy.read_bytes() == old
+    assert proposals.get_proposal(root, pid)["status"] == "pending"
+
+
+def test_approve_system_policy_aborts_if_staged_copy_differs(
+    root: Path, system_policy: Path, sudo_calls: list[list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    write_system(system_policy, dump(good()))
+    old = system_policy.read_bytes()
+    pid = mk(root)
+    real = privileged._run
+
+    def swap(argv: list[str], **kw: Any) -> tuple[int, bytes]:
+        rc = real(argv, **kw)
+        if argv[1].endswith("/tee"):
+            (system_policy.parent / ".policy.json.new").write_bytes(b"{}")  # raced content
+        return rc
+
+    monkeypatch.setattr(privileged, "_run", swap)
+    monkeypatch.setattr("sys.stdin", FakeTTY("y\n"))
+    assert approve(pid) == cli.EXIT_OPERATIONAL
+    assert system_policy.read_bytes() == old
+    assert not (system_policy.parent / ".policy.json.new").exists()
+    assert proposals.get_proposal(root, pid)["status"] == "pending"
+
+
+def install_system() -> int:
+    return cli.main(["policy", "install-system"])
+
+
+def test_install_system_moves_user_policy(
+    root: Path, system_policy: Path, sudo_calls: list[list[str]],
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:  # fmt: skip
+    system_policy.parent.rmdir()  # not in system mode yet
+    config.ensure_layout(root)
+    config.atomic_write(config.policy_path(root), dump(good()))
+    data = config.policy_path(root).read_bytes()
+    monkeypatch.setattr("sys.stdin", FakeTTY("y\n"))
+    assert install_system() == cli.EXIT_OK
+    assert system_policy.read_bytes() == data
+    assert stat.S_IMODE(system_policy.stat().st_mode) == 0o644
+    assert stat.S_IMODE(system_policy.parent.stat().st_mode) == 0o755
+    assert not config.policy_path(root).exists()
+    assert len(list(root.glob("policy.json.moved-to-system-*"))) == 1
+    capsys.readouterr()
+    assert cli.main(["policy", "validate"]) == cli.EXIT_OK  # now loads the system policy
+    assert config.policy_file(root) == system_policy
+
+
+def test_install_system_refusals(
+    root: Path, system_policy: Path, sudo_calls: list[list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    system_policy.parent.rmdir()
+    config.ensure_layout(root)
+    config.atomic_write(config.policy_path(root), dump(good()))
+    monkeypatch.setattr("sys.stdin", io.StringIO("y\n"))
+    assert install_system() == cli.EXIT_DENIED  # no terminal
+    monkeypatch.setattr("sys.stdin", FakeTTY("n\n"))
+    assert install_system() == cli.EXIT_OPERATIONAL  # not confirmed
+    config.atomic_write(config.policy_path(root), b"{}")
+    monkeypatch.setattr("sys.stdin", FakeTTY("y\n"))
+    assert install_system() == cli.EXIT_INVALID_POLICY
+    assert sudo_calls == [] and not system_policy.parent.exists()
+    system_policy.parent.mkdir(mode=0o755)
+    write_system(system_policy, dump(good()))
+    config.atomic_write(config.policy_path(root), dump(good()))
+    assert install_system() == cli.EXIT_OPERATIONAL  # already installed
+    assert sudo_calls == []
+
+
+def test_init_does_not_write_user_policy_in_system_mode(
+    root: Path, system_policy: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_system(system_policy, dump(good()))
+    assert cli.main(["init", "--no-claude-guard"]) == cli.EXIT_OK
+    assert not config.policy_path(root).exists()
+    assert str(system_policy) in capsys.readouterr().out

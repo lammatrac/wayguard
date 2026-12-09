@@ -1370,3 +1370,16 @@ def test_add_action_rejects_duplicate_id_from_host() -> None:
     with pytest.raises(PolicyInvalidError) as e:
         policy.add_action(dump(d), "project", "prod", "disk", json.dumps(NEW_ACTION))
     assert any("duplicate action id" in line for line in e.value.errors)
+
+
+def test_load_policy_prefers_system_policy(tmp_path: Path, system_policy: Path) -> None:
+    from tests.conftest import write_system
+
+    root = tmp_path / "wg"
+    config.ensure_layout(root)
+    other = good()
+    other["projects"]["user-only"] = other["projects"].pop("prod")
+    config.atomic_write(config.policy_path(root), dump(other))
+    write_system(system_policy, dump(good()))
+    p = policy.load_policy(root)
+    assert set(p.servers) == {"prod"} and p.path == system_policy

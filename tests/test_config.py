@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.conftest import write_system
 from wayguard import config
 
 
@@ -151,6 +152,87 @@ def test_policy_check_refuses_missing_and_non_regular(tmp_path: Path) -> None:
     config.policy_path(root).mkdir()
     with pytest.raises(config.PolicyPermissionError, match="regular"):
         config.check_policy_file(config.policy_path(root), root)
+
+
+# ---------------------------------------------------------------- system policy
+
+
+def test_user_mode_without_system_dir(tmp_path: Path) -> None:
+    root = tmp_path / "wg"
+    p = _policy(root)
+    assert not config.uses_system_policy()
+    assert config.active_policy_path(root) == p
+    assert config.policy_file(root) == p
+
+
+def test_system_mode_never_falls_back_to_user_policy(tmp_path: Path, system_policy: Path) -> None:
+    root = tmp_path / "wg"
+    _policy(root)
+    assert config.uses_system_policy()
+    assert config.active_policy_path(root) == system_policy
+    with pytest.raises(config.PolicyPermissionError, match="missing"):
+        config.policy_file(root)
+
+
+def test_system_policy_accepted(tmp_path: Path, system_policy: Path) -> None:
+    write_system(system_policy, b"{}")
+    assert config.policy_file(tmp_path / "wg") == system_policy
+
+
+@pytest.mark.parametrize("bad", [0o664, 0o646, 0o666])
+def test_system_policy_refuses_writable_file(tmp_path: Path, system_policy: Path, bad: int) -> None:
+    write_system(system_policy, b"{}", bad)
+    with pytest.raises(config.PolicyPermissionError, match="writable"):
+        config.policy_file(tmp_path / "wg")
+
+
+def test_system_policy_refuses_non_root_owner(
+    tmp_path: Path, system_policy: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_system(system_policy, b"{}")
+    monkeypatch.setattr(config, "SYSTEM_OWNER_UID", os.getuid() + 1)
+    with pytest.raises(config.PolicyPermissionError, match="root"):
+        config.policy_file(tmp_path / "wg")
+
+
+def test_system_policy_refuses_symlink_and_non_regular(tmp_path: Path, system_policy: Path) -> None:
+    real = system_policy.parent / "real.json"
+    write_system(real, b"{}")
+    system_policy.symlink_to(real)
+    with pytest.raises(config.PolicyPermissionError, match="symlink"):
+        config.policy_file(tmp_path / "wg")
+    system_policy.unlink()
+    system_policy.mkdir()
+    with pytest.raises(config.PolicyPermissionError, match="regular"):
+        config.policy_file(tmp_path / "wg")
+
+
+@pytest.mark.parametrize("level", [0, 1, 2])
+def test_system_policy_refuses_writable_ancestor(
+    tmp_path: Path, system_policy: Path, level: int
+) -> None:
+    write_system(system_policy, b"{}")
+    system_policy.parents[level].chmod(0o775)
+    with pytest.raises(config.PolicyPermissionError, match="directory"):
+        config.policy_file(tmp_path / "wg")
+
+
+def test_system_policy_refuses_non_root_ancestor(
+    tmp_path: Path, system_policy: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_system(system_policy, b"{}")
+    real_stat = os.stat
+
+    def fake_stat(p: object, *a: object, **k: object) -> os.stat_result:
+        st = real_stat(p, *a, **k)  # type: ignore[arg-type]
+        if Path(str(p)) == system_policy.parent:
+            return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink,
+                                   st.st_uid + 1, *tuple(st)[5:]))  # fmt: skip
+        return st
+
+    monkeypatch.setattr(os, "stat", fake_stat)
+    with pytest.raises(config.PolicyPermissionError, match="directory"):
+        config.policy_file(tmp_path / "wg")
 
 
 def test_hard_ceilings() -> None:

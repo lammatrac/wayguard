@@ -360,7 +360,11 @@ as `ok`. [S1 §1.4, §2.7]
 plus `audit prune --older-than DAYS`, `proposals dismiss ID`,
 `proposals mark-done ID` and `proposals approve ID (--project ID | --host ID)
 --action-id ID --action JSON` (human-only: needs a TTY and a `y` confirmation;
-the action comes from the command line, never from the proposal).
+the action comes from the command line, never from the proposal), and
+`policy install-system` (human-only: moves the user policy to the root-owned
+`/etc/wayguard/policy.json` through sudo; once `/etc/wayguard/` exists that is the
+only policy loaded, checked for root ownership of the file and every ancestor
+directory, and `approve` writes it through sudo running only fixed system tools).
 
 - **`init`:** Creates the layout and writes a sample policy with
   `servers: {}`. It refuses to overwrite an existing policy unless `--force` is

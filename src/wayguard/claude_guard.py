@@ -4,14 +4,17 @@ Two halves:
 
 * ``check_command`` / ``run_hook``: a ``PreToolUse`` hook that denies Bash commands
   which open a remote shell (ssh, scp, sftp, rsync to a host, docker over ssh, ...)
-  and points the agent at the WayGuard MCP tools instead.
+  and points the agent at the WayGuard MCP tools instead. It also keeps the agent away
+  from what only a person may change: WayGuard's config dirs, Claude Code's settings
+  (where this guard lives) and the human-only ``wayguard-mcp`` subcommands.
 * ``install`` / ``uninstall`` / ``status``: idempotent edits of Claude Code's
   user ``settings.json`` that register the hook and matching ``permissions.deny``
   rules, so ``wayguard-mcp init`` sets this up without manual editing.
 
 This is defense in depth, not a shell parser: a determined same-user process can
-still reach a host (a script file, an unknown wrapper). Server-side restriction of
-the SSH identity remains the real boundary.
+still reach a host (a script file, an unknown wrapper) or write a user-owned file.
+Server-side restriction of the SSH identity and a root-owned system policy
+(``policy install-system``) remain the real boundaries.
 """
 
 import json
@@ -31,6 +34,9 @@ from wayguard import config
 HOOK_SUBCOMMAND = "claude-pretooluse"
 HOOK_MARKER = f"wayguard hook {HOOK_SUBCOMMAND}"
 HOOK_TIMEOUT_SECONDS = 10
+HOOK_MATCHER = "Bash|Edit|Write|MultiEdit|NotebookEdit"
+FILE_TOOLS = {"Edit": "file_path", "Write": "file_path", "MultiEdit": "file_path",
+              "NotebookEdit": "notebook_path"}  # fmt: skip
 DENY_RULES = (
     "Bash(ssh *)",
     "Bash(scp *)",
@@ -38,12 +44,34 @@ DENY_RULES = (
     "Bash(sshpass *)",
     "Bash(ssh.exe *)",
     "Bash(scp.exe *)",
+    "Edit(~/.config/wayguard/**)",
+    "Edit(//etc/wayguard/**)",
+    "Edit(~/.claude/settings.json)",
+    "Edit(**/.claude/settings.json)",
+    "Edit(**/.claude/settings.local.json)",
 )
 GUIDANCE = (
     "Use the WayGuard MCP tools instead: list_servers, list_actions, then run_action. "
     "If no action fits, call propose_action. If the user really needs this command, "
     "ask them to run it themselves."
 )
+
+HUMAN_GUIDANCE = (
+    "WayGuard's configuration, its approvals and Claude Code's settings are changed only by "
+    "a person. Tell the user the exact command and let them run it in their own terminal."
+)
+# `wayguard-mcp` subcommands only a person may run (leading positional words).
+HUMAN_ONLY_SUBCOMMANDS = (
+    ("proposals", "approve"), ("proposals", "dismiss"), ("proposals", "mark-done"),
+    ("policy", "install-system"), ("init",), ("claude-guard", "install"),
+    ("claude-guard", "uninstall"), ("audit", "prune"),
+)  # fmt: skip
+SETTINGS_NAMES = frozenset({"settings.json", "settings.local.json"})
+
+
+class _HumanOnly(Exception):
+    """Internal: the command touches something only a person may change."""
+
 
 # Programs whose only job is reaching a remote host.
 REMOTE_PROGRAMS = frozenset({
@@ -100,15 +128,44 @@ def _tokens(text: str) -> list[str]:
     return list(lex)
 
 
+HUMAN_ONLY_FALLBACK = re.compile(
+    r"wayguard(-mcp)?\b.*\b(approve|dismiss|mark-done|install-system|init|install|uninstall|prune)\b",
+    re.DOTALL,
+)
+
+
 def _fallback(text: str) -> str | None:
+    if HUMAN_ONLY_FALLBACK.search(text):
+        return "possible human-only wayguard-mcp command (unparseable command line)"
     names = "|".join(re.escape(n) for n in sorted(REMOTE_PROGRAMS))
     if re.search(rf"(^|[^\w.-])({names})(\.exe)?($|[^\w.-])", text):
         return "possible remote shell command (unparseable command line)"
     return None
 
 
+def _wayguard_args(words: list[str]) -> list[str] | None:
+    """Arguments after `wayguard-mcp` (or `python -m wayguard`) anywhere in ``words``."""
+    for j, w in enumerate(words):
+        if _program(w) == "wayguard-mcp":
+            return words[j + 1 :]
+        if w == "wayguard" and j > 0 and words[j - 1] == "-m":
+            return words[j + 1 :]
+    return None
+
+
+def _check_human_only(words: list[str]) -> None:
+    args = _wayguard_args(words)
+    if args is None:
+        return
+    positional = tuple(a for a in args if not a.startswith("-"))
+    for sub in HUMAN_ONLY_SUBCOMMANDS:
+        if positional[: len(sub)] == sub:
+            raise _HumanOnly(f"`wayguard-mcp {' '.join(sub)}` is for a person only")
+
+
 def _check_simple(words: list[str]) -> str | None:
     """Inspect one simple command (no separators). ``words[0]`` is at command position."""
+    _check_human_only(words)
     i = 0
     while i < len(words):
         m = ASSIGNMENT.match(words[i])
@@ -186,9 +243,55 @@ def _scan(text: str, depth: int) -> str | None:
     return None
 
 
+def _protected_markers() -> tuple[str, ...]:
+    return (
+        ".config/wayguard",
+        str(config.default_root()),
+        str(config.SYSTEM_POLICY_PATH.parent),
+        "/etc/wayguard",
+        ".claude/settings",
+        str(claude_dir() / "settings"),
+    )
+
+
+def _human_only_reason(command: str) -> str | None:
+    if any(m in command for m in _protected_markers()):
+        return "this command touches WayGuard's configuration or Claude Code's settings"
+    try:
+        _scan(command, 0)
+    except _HumanOnly as e:
+        return str(e)
+    return None
+
+
 def check_command(command: str) -> str | None:
     """Return why ``command`` is denied, or ``None`` when it may run."""
-    return _scan(command, 0)
+    return _human_only_reason(command) or _scan(command, 0)
+
+
+def _is_protected_path(raw: str) -> bool:
+    p = Path(os.path.expanduser(raw))
+    candidates = {Path(os.path.abspath(p)), p.resolve()}  # lexical and symlink-resolved
+    dirs = [config.default_root(), config.SYSTEM_POLICY_PATH.parent, Path("/etc/wayguard")]
+    dirs = [Path(os.path.abspath(d)) for d in dirs] + [d.resolve() for d in dirs]
+    for c in candidates:
+        if any(c == d or d in c.parents for d in dirs):
+            return True
+        if c.name in SETTINGS_NAMES and (c.parent.name == ".claude"
+                                         or c.parent == claude_dir().resolve()):  # fmt: skip
+            return True
+    return False
+
+
+def _deny(stdout: TextIO, reason: str) -> int:
+    json.dump({
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": f"WayGuard: {reason}",
+        }
+    }, stdout)  # fmt: skip
+    return 0
 
 
 def run_hook(stdin: TextIO, stdout: TextIO, stderr: TextIO) -> int:
@@ -200,27 +303,36 @@ def run_hook(stdin: TextIO, stdout: TextIO, stderr: TextIO) -> int:
     except ValueError:
         print("wayguard: unreadable hook input; command refused", file=stderr)
         return 2
-    if event.get("tool_name") != "Bash":
-        return 0
+    tool = event.get("tool_name")
     tool_input = event.get("tool_input")
+    if tool in FILE_TOOLS:
+        raw = tool_input.get(FILE_TOOLS[tool]) if isinstance(tool_input, dict) else None
+        if not isinstance(raw, str) or not raw:
+            print(f"wayguard: {tool} call without a path; refused", file=stderr)
+            return 2
+        try:
+            protected = _is_protected_path(raw)
+        except (OSError, RuntimeError, ValueError):
+            protected = True  # fail closed
+        if protected:
+            return _deny(stdout, f"this path is protected. {HUMAN_GUIDANCE}")
+        return 0
+    if tool != "Bash":
+        return 0
     command = tool_input.get("command") if isinstance(tool_input, dict) else None
     if not isinstance(command, str):
         print("wayguard: Bash call without a command string; refused", file=stderr)
         return 2
     try:
+        human = _human_only_reason(command)
+        if human is not None:
+            return _deny(stdout, f"{human}. {HUMAN_GUIDANCE}")
         reason = check_command(command)
     except Exception:  # noqa: BLE001 - fail closed
         reason = "the WayGuard guard could not analyse this command"
     if reason is None:
         return 0
-    json.dump({
-        "hookSpecificOutput": {
-            "hookEventName": "PreToolUse",
-            "permissionDecision": "deny",
-            "permissionDecisionReason": f"WayGuard: {reason}. {GUIDANCE}",
-        }
-    }, stdout)  # fmt: skip
-    return 0
+    return _deny(stdout, f"{reason}. {GUIDANCE}")
 
 
 # ---------------------------------------------------------------- settings.json
@@ -310,7 +422,7 @@ def install(path: Path) -> Change:
     deny.extend(r for r in DENY_RULES if r not in deny)
     hooks = _section(after, "hooks", dict)
     pre = _strip_ours(_section(hooks, "PreToolUse", list))
-    pre.append({"matcher": "Bash", "hooks": [
+    pre.append({"matcher": HOOK_MATCHER, "hooks": [
         {"type": "command", "command": hook_command(), "timeout": HOOK_TIMEOUT_SECONDS}
     ]})  # fmt: skip
     hooks["PreToolUse"] = pre
@@ -360,7 +472,7 @@ def status(path: Path) -> Status:
     hooks = data.get("hooks")
     pre = hooks.get("PreToolUse") if isinstance(hooks, dict) else None
     ours = [h for e in (pre if isinstance(pre, list) else [])
-            if isinstance(e, dict) and e.get("matcher") == "Bash"
+            if isinstance(e, dict) and e.get("matcher") == HOOK_MATCHER
             and isinstance(e.get("hooks"), list)
             for h in e["hooks"] if _is_ours(h)]  # fmt: skip
     return Status(

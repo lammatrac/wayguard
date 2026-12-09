@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.conftest import write_system
 from tests.test_policy import dump, good
 from wayguard import cli, config, doctor
 
@@ -84,13 +85,14 @@ def test_prints_policy_path(tmp_path: Path, data: bytes | None) -> None:
     root = make_root(tmp_path, data)
     lines: list[str] = []
     run(root, fake_ssh(tmp_path), lines)
-    assert f"info policy file: {config.policy_path(root)}" in lines
+    assert f"info policy file: {config.policy_path(root)} (user-owned)" in lines
+    assert any(line.startswith("WARN policy owner") and "install-system" in line for line in lines)
 
 
 def test_prints_policy_path_when_missing(tmp_path: Path) -> None:
     lines: list[str] = []
     run(tmp_path / "nope", fake_ssh(tmp_path), lines)
-    assert f"info policy file: {tmp_path / 'nope' / 'policy.json'}" in lines
+    assert f"info policy file: {tmp_path / 'nope' / 'policy.json'} (user-owned)" in lines
 
 
 def test_cli_doctor_wired(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -98,3 +100,37 @@ def test_cli_doctor_wired(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setattr(cli, "default_root", lambda: root)
     monkeypatch.setattr(doctor, "TRUSTED_SSH_PATHS", (fake_ssh(tmp_path),))
     assert cli.main(["doctor"]) == 0
+
+
+def test_system_policy_reported_and_user_policy_not_required(
+    tmp_path: Path, system_policy: Path
+) -> None:
+    root = tmp_path / "cfg"
+    config.ensure_layout(root)  # no user policy.json
+    write_system(system_policy, dump(good()))
+    lines: list[str] = []
+    assert run(root, fake_ssh(tmp_path), lines) == 0
+    assert f"info policy file: {system_policy} (root-owned system policy)" in lines
+    assert not any(line.startswith("WARN policy owner") for line in lines)
+    assert not any("policy.json" in line and "FAIL" in line for line in lines)
+
+
+def test_system_policy_unsafe_fails(tmp_path: Path, system_policy: Path) -> None:
+    root = tmp_path / "cfg"
+    config.ensure_layout(root)
+    write_system(system_policy, dump(good()), 0o666)
+    lines: list[str] = []
+    assert run(root, fake_ssh(tmp_path), lines) == 3
+
+
+def test_warns_when_wayguard_code_is_writable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lines: list[str] = []
+    monkeypatch.setattr(doctor, "_writable_code_dir", lambda: tmp_path)
+    run(make_root(tmp_path), fake_ssh(tmp_path), lines)
+    assert any(line.startswith("WARN install") and str(tmp_path) in line for line in lines)
+    lines.clear()
+    monkeypatch.setattr(doctor, "_writable_code_dir", lambda: None)
+    run(make_root(tmp_path), fake_ssh(tmp_path), lines)
+    assert not any(line.startswith("WARN install") for line in lines)

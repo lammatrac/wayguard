@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from wayguard import claude_guard as g
+from wayguard import config
 
 # The command a Claude Code session actually used to bypass WayGuard.
 OBSERVED_BYPASS = (
@@ -167,7 +168,7 @@ def test_install_creates_settings(isolated_claude_dir: Path) -> None:
     data = json.loads(p.read_text())
     assert set(g.DENY_RULES) <= set(data["permissions"]["deny"])
     [entry] = data["hooks"]["PreToolUse"]
-    assert entry["matcher"] == "Bash"
+    assert entry["matcher"] == g.HOOK_MATCHER
     assert entry["hooks"][0]["command"] == g.hook_command()
     assert stat.S_IMODE(p.stat().st_mode) == 0o600
     assert g.status(p).ok
@@ -204,7 +205,8 @@ def test_install_refreshes_stale_hook_path(isolated_claude_dir: Path) -> None:
     p = settings(isolated_claude_dir)
     p.parent.mkdir(parents=True)
     stale = {"type": "command", "command": f"/old/python -m {g.HOOK_MARKER}"}
-    p.write_text(json.dumps({"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [stale]}]}}))
+    pre = [{"matcher": g.HOOK_MATCHER, "hooks": [stale]}]
+    p.write_text(json.dumps({"hooks": {"PreToolUse": pre}}))
     assert g.status(p).hook and not g.status(p).current_path
     g.install(p)
     [entry] = json.loads(p.read_text())["hooks"]["PreToolUse"]
@@ -348,3 +350,109 @@ def test_doctor_reports_guard(isolated_claude_dir: Path, tmp_path: Path) -> None
     lines.clear()
     doctor.run_doctor(tmp_path / "none", ssh_candidates=[], out=lines.append)
     assert any(line.startswith("ok   claude guard") for line in lines)
+
+
+# ---- WayGuard config and Claude settings are human-only ----
+
+HUMAN_ONLY = [
+    "wayguard-mcp proposals approve 1 --project p --action-id a --action '{}'",
+    "uv run wayguard-mcp proposals mark-done 1",
+    "wayguard-mcp proposals dismiss 1",
+    "python -m wayguard policy install-system",
+    ".venv/bin/wayguard-mcp claude-guard uninstall",
+    "wayguard-mcp claude-guard install",
+    "wayguard-mcp init --force",
+    "wayguard-mcp audit prune --older-than 1",
+    "cd /x && script -qc 'wayguard-mcp proposals approve 1' /dev/null",
+    "cat ~/.config/wayguard/policy.json",
+    "sed -i s/a/b/ /etc/wayguard/policy.json",
+    "echo '{}' > ~/.claude/settings.json",
+    "cp x .claude/settings.local.json",
+    'python3 -c \'open("/home/u/.config/wayguard/policy.json", "w")\'',
+]
+HUMAN_OK = [
+    "wayguard-mcp proposals list --all",
+    "wayguard-mcp proposals show 1",
+    "wayguard-mcp claude-guard status",
+    "wayguard-mcp policy validate",
+    "wayguard-mcp actions list",
+    "wayguard-mcp audit tail",
+    "wayguard-mcp doctor",
+    "echo approve init prune",
+]
+
+
+@pytest.mark.parametrize("cmd", HUMAN_ONLY)
+def test_human_only_commands_blocked(cmd: str) -> None:
+    assert g.check_command(cmd) is not None, cmd
+
+
+@pytest.mark.parametrize("cmd", HUMAN_OK)
+def test_read_only_wayguard_commands_allowed(cmd: str) -> None:
+    assert g.check_command(cmd) is None, cmd
+
+
+@pytest.fixture
+def wg_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    r = tmp_path / "home" / ".config" / "wayguard"
+    r.mkdir(parents=True)
+    monkeypatch.setattr(config, "default_root", lambda: r)
+    return r
+
+
+def file_event(tool: str, path: object, key: str = "file_path") -> dict[str, object]:
+    return {"tool_name": tool, "tool_input": {key: path}}
+
+
+def decision(out: str) -> str:
+    return str(json.loads(out)["hookSpecificOutput"]["permissionDecision"])
+
+
+def test_hook_refuses_file_tools_on_protected_paths(
+    wg_home: Path, isolated_claude_dir: Path, tmp_path: Path
+) -> None:
+    link = tmp_path / "innocent.json"
+    link.symlink_to(wg_home / "policy.json")
+    for ev in [
+        file_event("Edit", str(wg_home / "policy.json")),
+        file_event("Write", str(wg_home / "proposals" / "x.json")),
+        file_event("MultiEdit", str(config.SYSTEM_POLICY_PATH)),
+        file_event("Write", str(isolated_claude_dir / "settings.json")),
+        file_event("Edit", str(tmp_path / "proj" / ".claude" / "settings.local.json")),
+        file_event("NotebookEdit", str(wg_home / "n.ipynb"), "notebook_path"),
+        file_event("Write", str(link)),
+        file_event("Edit", str(wg_home / ".." / "wayguard" / "policy.json")),
+    ]:
+        code, out, _ = hook(ev)
+        assert code == 0 and decision(out) == "deny", ev
+        assert "person" in json.loads(out)["hookSpecificOutput"]["permissionDecisionReason"]
+
+
+def test_hook_allows_file_tools_elsewhere(wg_home: Path, tmp_path: Path) -> None:
+    for ev in [file_event("Edit", str(tmp_path / "src" / "x.py")),
+               file_event("Write", str(tmp_path / "wayguard" / "policy.json"))]:  # fmt: skip
+        assert hook(ev) == (0, "", ""), ev
+
+
+def test_hook_refuses_file_tool_without_path() -> None:
+    code, out, err = hook({"tool_name": "Write", "tool_input": {}})
+    assert code == 2 and out == "" and "refused" in err
+
+
+def test_status_reports_old_bash_only_hook_as_missing(isolated_claude_dir: Path) -> None:
+    p = settings(isolated_claude_dir)
+    p.parent.mkdir(parents=True)
+    old = {"type": "command", "command": g.hook_command()}
+    p.write_text(json.dumps({"permissions": {"deny": list(g.DENY_RULES)},
+                             "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [old]}]}}))  # fmt: skip
+    assert not g.status(p).ok
+    g.install(p)
+    assert g.status(p).ok
+    pre = json.loads(p.read_text())["hooks"]["PreToolUse"]
+    assert [e["matcher"] for e in pre] == [g.HOOK_MATCHER]
+
+
+def test_deny_rules_cover_config_and_settings() -> None:
+    assert "Edit(~/.config/wayguard/**)" in g.DENY_RULES
+    assert "Edit(//etc/wayguard/**)" in g.DENY_RULES
+    assert "Edit(~/.claude/settings.json)" in g.DENY_RULES

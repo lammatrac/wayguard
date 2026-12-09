@@ -38,11 +38,12 @@ Then edit `~/.config/wayguard/policy.json` by hand to add your SSH aliases and r
 | `~/.local/share/uv/tools/wayguard-mcp/` | `uv tool install` | Isolated Python environment holding the package and its dependency (`mcp`). |
 | `~/.local/bin/wayguard-mcp` | `uv tool install` | Console command (a link into the environment above). |
 | `~/.config/wayguard/` (mode `0700`) | `wayguard-mcp init` | User-scoped configuration root. |
-| `~/.config/wayguard/policy.json` (mode `0600`) | `wayguard-mcp init` | Human-maintained allowlist. `init --force` keeps a backup of the previous file. |
+| `~/.config/wayguard/policy.json` (mode `0600`) | `wayguard-mcp init` | Human-maintained allowlist (user mode). `init --force` keeps a backup of the previous file. Any process running as you, including an AI agent, can change it; move it with `policy install-system`. |
+| `/etc/wayguard/policy.json` (owner root, mode `0644`) | `sudo` via `wayguard-mcp policy install-system` | System mode: the allowlist only root can change. Once `/etc/wayguard/` exists it is the only policy used (never a fallback to the user file). `proposals approve` writes it through `sudo`. |
 | `~/.config/wayguard/audit.jsonl` (mode `0600`) | first audited tool call | Metadata-only audit log; raw command output is not recorded. |
 | `~/.config/wayguard/proposals/` (mode `0700`) | `init` / `propose_action` | Inert, non-executable action proposals written by agents. |
 | `~/.config/wayguard/state/` (mode `0700`) | `init` / runtime | Lock files (`audit.lock`, `proposals.lock`). |
-| `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`) | `init` / `claude-guard install`, only when Claude Code is installed | A `PreToolUse` hook on `Bash` that runs `wayguard-mcp hook claude-pretooluse`, plus `permissions.deny` rules for `ssh`, `scp`, `sftp` and `sshpass`. Everything else in the file is kept; the previous version is saved as `settings.json.wayguard-bak-<timestamp>`. Skip with `init --no-claude-guard`. |
+| `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`) | `init` / `claude-guard install`, only when Claude Code is installed | A `PreToolUse` hook on `Bash`, `Edit`, `Write`, `MultiEdit` and `NotebookEdit` that runs `wayguard-mcp hook claude-pretooluse`, plus `permissions.deny` rules for `ssh`, `scp`, `sftp`, `sshpass` and for editing WayGuard's config directories and Claude Code's settings files (Section 3.10). Everything else in the file is kept; the previous version is saved as `settings.json.wayguard-bak-<timestamp>`. Skip with `init --no-claude-guard`. |
 | Agent client config (e.g. `~/.claude.json`, `~/.codex/config.toml`, `~/.gemini/settings.json`, `~/.cursor/mcp.json`) | you / `claude mcp add` | One `wayguard` MCP server entry that runs `wayguard-mcp serve`. |
 
 What it does **not** change: it installs no system packages, background daemons, or services; it opens no network port (the agent starts it as a stdio child process); and it does not modify `~/.ssh/config`, `known_hosts`, SSH keys, or anything on remote servers. SSH aliases, identities, and host keys are set up by you (Sections 3.3–3.4).
@@ -433,6 +434,7 @@ wayguard-mcp claude-guard install|uninstall|status
 wayguard-mcp hook claude-pretooluse
 wayguard-mcp doctor
 wayguard-mcp policy validate
+wayguard-mcp policy install-system
 wayguard-mcp actions list [--server SERVER_ID]
 wayguard-mcp proposals list [--all]
 wayguard-mcp proposals show PROPOSAL_ID
@@ -449,10 +451,11 @@ Required behavior:
 - `init`: creates the configuration directory and a restrictive example policy. It must not add real servers or permissions automatically. When Claude Code is installed (its config directory exists) and `--no-claude-guard` is not given, it also performs `claude-guard install`, even when the policy already exists.
 - `claude-guard install`: idempotently adds the direct-SSH `PreToolUse` hook and deny rules to Claude Code's user `settings.json`, preserving every other setting and saving a timestamped backup when it changes the file. Refuses to touch an invalid JSON file. `uninstall` removes exactly what `install` added; `status` exits 0 only when the hook (pointing at this install) and all deny rules are present.
 - `hook claude-pretooluse`: the hook itself; reads Claude Code's hook JSON from stdin and denies Bash commands that reach a remote host. Fails closed on malformed input.
-- `doctor`: checks the Python version, the trusted OpenSSH binary, configuration paths and modes, and policy validity, entirely offline. It prints the policy file path (`info policy file: ...`). For each configured alias it runs `ssh -G` and reports only `resolvable: yes/no` (the output of `ssh -G` is discarded, never printed or logged). Exit code is 0 when all checks pass.
+- `doctor`: checks the Python version, the trusted OpenSSH binary, configuration paths and modes, and policy validity, entirely offline. It prints the active policy file and whether it is the user-owned or the root-owned system policy (`info policy file: ...`), warns in user mode that any agent running as you can change the policy, and warns when WayGuard's own code is writable by you (an agent could then change WayGuard itself; install it root-owned). For each configured alias it runs `ssh -G` and reports only `resolvable: yes/no` (the output of `ssh -G` is discarded, never printed or logged). Exit code is 0 when all checks pass.
 - `policy validate`: validates schema and semantic/security constraints without executing remote operations.
+- `policy install-system`: human only (needs a terminal and a `y`). Validates your user policy, then uses `sudo` to create `/etc/wayguard/` (root, `0755`) and install the policy there (root, `0644`), and renames the user file to `policy.json.moved-to-system-<timestamp>`. Only fixed system tools run as root (`install`, `tee`, `cat`, `chmod`, `cp`, `mv`, `rm` from `/usr/bin` or `/bin`), never WayGuard's own code, and root never opens a path you (or an agent) control: the policy bytes reach root on stdin, the staged file is created root-only (`0600`) inside `/etc/wayguard/`, read back and compared, and only then made `0644` and renamed into place. The system policy is accepted only when it is a regular file owned by root, not group/other writable, in directories that are all root-owned and not group/other writable.
 - `actions list`: displays actions configured by the human.
-- `proposals list/show/dismiss/mark-done`: human review only. `list` shows pending proposals (`--all` also shows dismissed and done ones); `dismiss` and `mark-done` are terminal. `approve` adds one action that you supply on the command line to `projects.ID.actions` or `hosts.ID.actions`, validates the whole policy, shows a preview, and writes only after you answer `y` at an interactive prompt (it refuses when stdin is not a terminal, so an agent's shell tool cannot approve). It keeps a `policy.json.bak-<timestamp>` copy and marks the proposal done. The action never comes from the proposal text. These are not available through MCP.
+- `proposals list/show/dismiss/mark-done`: human review only. `list` shows pending proposals (`--all` also shows dismissed and done ones); `dismiss` and `mark-done` are terminal. `approve` adds one action that you supply on the command line to `projects.ID.actions` or `hosts.ID.actions`, validates the whole policy, shows a preview, and writes only after you answer `y` at an interactive prompt (it refuses when stdin is not a terminal, so an agent's shell tool cannot approve). It keeps a `policy.json.bak-<timestamp>` copy and marks the proposal done. With a system policy it writes through `sudo` (you type your password): the new bytes go to root on stdin, are staged root-only in `/etc/wayguard/`, read back and compared with what was validated, then made `0644` and renamed into place. The action never comes from the proposal text. These are not available through MCP.
 - `audit tail`: displays metadata. Raw command output is not recorded by default. `audit prune --older-than DAYS` (DAYS at least 1) removes older lines and prints how many were removed.
 
 Exit codes must distinguish success, invalid policy, denied action, operational error, and internal error. Error messages must be useful but must not disclose secrets, environment variables, private key paths unless explicitly requested by the local human CLI, or raw SSH config.
@@ -834,8 +837,8 @@ For example, the agent may need to inspect a different log file or filter a part
        --action '{"description": "...", "risk": "read-only", "executable": "/usr/bin/...", "args": [...], "parameters": {}}'
      ```
 
-     It validates the resulting policy, shows a preview, asks `[y/N]`, keeps a backup, and marks the proposal done. Use `--host HOST_ID` instead of `--project` for an action every project on that host should get. Actions in templates or new shared parameters still need a manual edit.
-   - or edit `policy.json` by hand (`doctor` prints its path), run `wayguard-mcp policy validate`, then `wayguard-mcp proposals mark-done PROPOSAL_ID`.
+     It validates the resulting policy, shows a preview, asks `[y/N]`, keeps a backup, and marks the proposal done. With the root-owned system policy, `sudo` then asks for your password. Use `--host HOST_ID` instead of `--project` for an action every project on that host should get. Actions in templates or new shared parameters still need a manual edit.
+   - or edit `policy.json` by hand (`doctor` prints its path; for the system policy use `sudoedit /etc/wayguard/policy.json`), run `wayguard-mcp policy validate`, then `wayguard-mcp proposals mark-done PROPOSAL_ID`.
 5. Check the result with `wayguard-mcp actions list --server PROJECT_ID`.
 
 6. Restart or reload the MCP server as documented by the implementation and confirm that the new action appears in `actions list`.
@@ -851,17 +854,24 @@ MCP registration does **not** block an agent's built-in terminal tool from execu
 
   ```json
   {
-    "permissions": { "deny": ["Bash(ssh *)", "Bash(scp *)", "Bash(sftp *)", "Bash(sshpass *)", "Bash(ssh.exe *)", "Bash(scp.exe *)"] },
+    "permissions": { "deny": [
+      "Bash(ssh *)", "Bash(scp *)", "Bash(sftp *)", "Bash(sshpass *)", "Bash(ssh.exe *)", "Bash(scp.exe *)",
+      "Edit(~/.config/wayguard/**)", "Edit(//etc/wayguard/**)", "Edit(~/.claude/settings.json)",
+      "Edit(**/.claude/settings.json)", "Edit(**/.claude/settings.local.json)"
+    ] },
     "hooks": {
       "PreToolUse": [
-        { "matcher": "Bash", "hooks": [{ "type": "command", "command": "<wayguard python> -m wayguard hook claude-pretooluse", "timeout": 10 }] }
+        { "matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit", "hooks": [{ "type": "command", "command": "<wayguard python> -m wayguard hook claude-pretooluse", "timeout": 10 }] }
       ]
     }
   }
   ```
 
+  The same hook keeps the agent away from what only a person may change. File tools (`Edit`, `Write`, `MultiEdit`, `NotebookEdit`) are refused on any path inside `~/.config/wayguard/` or `/etc/wayguard/` (also through a symlink or `..`) and on Claude Code `settings.json` / `settings.local.json` files, where this guard itself lives. Bash commands are refused when they name those locations or run a human-only subcommand: `wayguard-mcp proposals approve|dismiss|mark-done`, `policy install-system`, `init`, `claude-guard install|uninstall`, `audit prune` (also via `uv run`, `python -m wayguard`, `script` or `bash -c`). Read-only subcommands (`proposals list/show`, `policy validate`, `actions list`, `audit tail`, `doctor`, `claude-guard status`) stay allowed. The agent is told to hand the command to the user. Side effect: Claude Code can no longer edit its own settings files for you; do that yourself. This filter is text matching, not a boundary: a script file, or a path assembled at run time, can get past it. The boundary for the policy is the root-owned system policy (`policy install-system`), which no process running as you can change. An install from before this change reports `claude-guard status` as not installed until you run `claude-guard install` again.
+
   The deny rules only match commands that start with the program. The hook tokenizes the whole command line and denies, with a message pointing the agent to `list_servers` / `run_action` / `propose_action`: `ssh`, `scp`, `sftp`, `sshpass`, `autossh`, `mosh`, `pssh`, `pdsh`, `sshfs`, `ansible` and similar (also as absolute paths, `.exe` on WSL, or quoted); the same inside `&&`/`;`/`|` chains, loops, `$(…)`, backticks, `bash -c`, `eval`, and wrappers such as `sudo`, `env`, `timeout`, `xargs` and `watch`; `rsync` to a host or with `-e`; `docker`/`podman` against a remote engine (`-H`, `--context`, `DOCKER_HOST`); `GIT_SSH_COMMAND` and `core.sshCommand` overrides; `gcloud`/`doctl`/`az` ssh and `aws ssm` sessions; and SSH libraries such as `paramiko` in inline scripts. Unparseable input or an internal error is denied. It is still defense in depth, not a complete shell parser: a script file written to disk and then executed, or a program invoked through a variable built at run time, can get past it. Restart Claude Code sessions after installing it.
 - For Codex, Gemini CLI, Cursor, and other clients, review the current native command permissions, hooks, and sandboxing options. Do not assume that a Claude Code hook applies to other clients.
+- Make the policy root-owned with `wayguard-mcp policy install-system`, and install WayGuard itself where your user cannot write it (for example a root-owned tool directory). Otherwise any agent running as you can edit the policy, or WayGuard's code (including this hook), directly. `doctor` warns about both.
 - Do not give the agent an unrestricted production SSH key and rely only on an instruction in `CLAUDE.md`, `AGENTS.md`, or another prompt file. Prompt instructions are not enforcement.
 - For stronger assurance, use a dedicated key restricted by the remote server to an administrator-maintained gateway that supports only the reviewed diagnostic actions.
 

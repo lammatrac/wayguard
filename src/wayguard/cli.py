@@ -2,12 +2,13 @@
 
 import argparse
 import json
+import os
 import sys
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Literal
 
-from wayguard import __version__, audit, claude_guard, config, doctor, proposals
+from wayguard import __version__, audit, claude_guard, config, doctor, privileged, proposals
 from wayguard import policy as policy_mod
 from wayguard.config import default_root
 
@@ -56,6 +57,10 @@ def build_parser() -> argparse.ArgumentParser:
     pol = sub.add_parser("policy", help="policy tools")
     pol_sub = pol.add_subparsers(dest="policy_command", required=True)
     pol_sub.add_parser("validate", help="validate the policy offline")
+    pol_sub.add_parser(
+        "install-system",
+        help=f"move your policy to {config.SYSTEM_POLICY_PATH} (root-owned; changes need sudo)",
+    )
 
     act = sub.add_parser("actions", help="action tools")
     act_sub = act.add_subparsers(dest="actions_command", required=True)
@@ -153,6 +158,10 @@ def _cmd_init(force: bool, guard: bool) -> int:
     root = default_root()
     config.ensure_layout(root)
     guard_code = _install_claude_guard() if guard else EXIT_OK
+    if config.uses_system_policy():
+        print(f"initialized {root}; the system policy {config.SYSTEM_POLICY_PATH} is in use, "
+              "so no user policy was written")  # fmt: skip
+        return guard_code
     path = config.policy_path(root)
     if path.exists() or path.is_symlink():
         if not force:
@@ -236,7 +245,7 @@ def _cmd_approve(args: argparse.Namespace) -> int:
     kind: Literal["project", "host"] = "project" if args.project is not None else "host"
     target = args.project if args.project is not None else args.host
     try:
-        resolved = config.check_policy_file(config.policy_path(root), root)
+        resolved = config.policy_file(root)
     except config.PolicyPermissionError as e:
         _err(f"policy refused: {e}")
         return EXIT_DENIED
@@ -264,10 +273,18 @@ def _cmd_approve(args: argparse.Namespace) -> int:
     if resolved.read_bytes() != old:
         _err("policy changed while waiting for confirmation; nothing written, run again")
         return EXIT_OPERATIONAL
-    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
-    backup = resolved.with_name(f"{resolved.name}.bak-{stamp}")
-    config.atomic_write(backup, old)
-    config.atomic_write(resolved, new)
+    if config.uses_system_policy():
+        print("the system policy is root-owned: sudo may ask for your password")
+        try:
+            backup = privileged.write_system_policy(new)
+        except privileged.PrivilegedError as e:
+            _err(f"system policy not changed: {e}")
+            return EXIT_OPERATIONAL
+    else:
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+        backup = resolved.with_name(f"{resolved.name}.bak-{stamp}")
+        config.atomic_write(backup, old)
+        config.atomic_write(resolved, new)
     print(f"policy updated (previous version saved to {backup})")
     try:
         proposals.set_status(root, args.id, "done")
@@ -276,6 +293,48 @@ def _cmd_approve(args: argparse.Namespace) -> int:
         return EXIT_OPERATIONAL
     print(f"{args.id}: done")
     print("restart Claude Code (or reconnect the wayguard MCP server) to load the new policy")
+    return EXIT_OK
+
+
+def _cmd_install_system() -> int:
+    """Human-only: move the user policy to the root-owned system path (sudo)."""
+    if not sys.stdin.isatty():
+        _err("install-system needs an interactive terminal; run it yourself")
+        return EXIT_DENIED
+    root = default_root()
+    target = config.SYSTEM_POLICY_PATH
+    if os.path.lexists(target):
+        _err(f"{target} already exists; change it with `proposals approve` or sudoedit")
+        return EXIT_OPERATIONAL
+    try:
+        user = config.check_policy_file(config.policy_path(root), root)
+        data = user.read_bytes()
+    except config.PolicyPermissionError as e:
+        _err(f"policy refused: {e}")
+        return EXIT_DENIED
+    try:
+        policy_mod.parse_policy(data)
+    except policy_mod.PolicyInvalidError as e:
+        _err("policy invalid; nothing installed:")
+        for line in e.errors:
+            _err(f"  {line}")
+        return EXIT_INVALID_POLICY
+    print(f"install {user} as {target} (owner root, mode 0644).")
+    print("Afterwards only sudo can change the policy, so no agent running as you can.")
+    if not _confirm("Install the system policy? [y/N] "):
+        _err("not confirmed; nothing installed")
+        return EXIT_OPERATIONAL
+    print("sudo may ask for your password")
+    try:
+        privileged.write_system_policy(data, create_dir=True)
+    except privileged.PrivilegedError as e:
+        _err(f"system policy not installed: {e}")
+        return EXIT_OPERATIONAL
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+    moved = root / f"policy.json.moved-to-system-{stamp}"
+    os.replace(config.policy_path(root), moved)
+    print(f"installed {target}; your old policy is kept as {moved}")
+    print("restart Claude Code (or reconnect the wayguard MCP server) to load it")
     return EXIT_OK
 
 
@@ -330,6 +389,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "claude-guard":
             return _cmd_claude_guard(args.guard_command)
         if args.command == "policy":
+            if args.policy_command == "install-system":
+                return _cmd_install_system()
             return _cmd_validate()
         if args.command == "actions":
             return _cmd_actions_list(args.server)

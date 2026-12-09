@@ -4,12 +4,14 @@ Never prints ``ssh -G`` output (CON-006): its stdout/stderr go to DEVNULL and on
 exit status is turned into "resolvable: yes/no". No alias, path of a key or host is shown.
 """
 
+import os
 import stat
 import subprocess
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
+import wayguard
 from wayguard import claude_guard, command, config
 from wayguard import policy as policy_mod
 from wayguard.command import TRUSTED_SSH_PATHS
@@ -29,8 +31,9 @@ def _mode(p: Path) -> int:
 def _check_modes(root: Path, out: Callable[[str], None]) -> bool:
     ok = True
     targets = [(root, config.DIR_MODE), (config.proposals_dir(root), config.DIR_MODE),
-               (config.state_dir(root), config.DIR_MODE),
-               (config.policy_path(root), config.FILE_MODE)]  # fmt: skip
+               (config.state_dir(root), config.DIR_MODE)]  # fmt: skip
+    if not config.uses_system_policy():
+        targets.append((config.policy_path(root), config.FILE_MODE))
     for path, want in targets:
         label = path.name if path != root else "config root"
         try:
@@ -61,6 +64,14 @@ def _resolvable(ssh: str, alias: str) -> bool:
     except (OSError, subprocess.SubprocessError):
         return False
     return r.returncode == 0
+
+
+def _writable_code_dir() -> Path | None:
+    """WayGuard's package directory if the current user can write it (or any file in it)."""
+    pkg = Path(wayguard.__file__).resolve().parent
+    if os.access(pkg, os.W_OK) or any(os.access(f, os.W_OK) for f in pkg.glob("*.py")):
+        return pkg
+    return None
 
 
 def _check_claude_guard(out: Callable[[str], None]) -> None:
@@ -107,7 +118,15 @@ def run_doctor(
     if not _check_modes(root, out):
         code = code or EXIT_OPERATIONAL
 
-    out(f"info policy file: {config.policy_path(root)}")
+    if config.uses_system_policy():
+        out(f"info policy file: {config.SYSTEM_POLICY_PATH} (root-owned system policy)")
+    else:
+        out(f"info policy file: {config.policy_path(root)} (user-owned)")
+        out("WARN policy owner: any AI agent running as you can change this file. "
+            "Run `wayguard-mcp policy install-system` to make it root-owned")  # fmt: skip
+    if (code_dir := _writable_code_dir()) is not None:
+        out(f"WARN install: WayGuard's code in {code_dir} is writable by you, so an agent "
+            "could change WayGuard itself; install it root-owned")  # fmt: skip
     pol: policy_mod.Policy | None = None
     try:
         pol = policy_mod.load_policy(root)
