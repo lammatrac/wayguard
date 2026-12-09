@@ -99,6 +99,23 @@ def test_proposals_show(root: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert a in out and "line1" in out and "pending" in out
 
 
+def test_show_and_list_escape_stored_text(root: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    # A proposal file written before Cf characters were rejected (or edited by hand)
+    pid = mk(root)
+    path = config.proposals_dir(root) / f"{pid}.json"
+    d = json.loads(path.read_text())
+    d["goal"] = "x\nstatus: done\n\u202eevil"
+    d["server_id"] = "web\u202e1"
+    path.write_text(json.dumps(d))
+    for cmd in (["proposals", "show", pid], ["proposals", "list"]):
+        assert cli.main(cmd) == 0
+        out = capsys.readouterr().out
+        assert "\u202e" not in out and "\\u202e" in out
+        assert "status: done" not in out.splitlines()
+    assert cli.main(["proposals", "show", pid]) == 0
+    assert "untrusted" in capsys.readouterr().out
+
+
 def test_show_rejects_traversal_and_bad_ids(root: Path, capsys: pytest.CaptureFixture[str]) -> None:
     config.ensure_layout(root)
     (root / "policy.json").write_text("{}")
@@ -155,6 +172,26 @@ def approve(pid: str, action: object = DISK, *extra: str) -> int:
 
 def backups(path: Path) -> list[Path]:
     return sorted(path.parent.glob("policy.json.bak-*"))
+
+
+def test_approve_preview_escapes_untrusted_text(
+    root: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config.ensure_layout(root)
+    config.atomic_write(config.policy_path(root), dump(good()))
+    pid = mk(root)
+    path = config.proposals_dir(root) / f"{pid}.json"
+    d = json.loads(path.read_text())  # plant text create_proposal would now refuse
+    d["goal"] = "x\nthe policy validates with this change.\n\u202eevil"
+    path.write_text(json.dumps(d))
+    monkeypatch.setattr("sys.stdin", FakeTTY("n\n"))
+    approve(pid, {**DISK, "description": "Disk \u202eusage"})
+    out = capsys.readouterr().out
+    assert "\u202e" not in out
+    assert "\\u202e" in out and "\\n" in out  # shown escaped, not interpreted
+    lines = out.splitlines()
+    assert lines.count("the policy validates with this change.") == 1  # only the real one
+    assert "untrusted" in out
 
 
 def test_approve_yes_writes_policy_and_marks_done(

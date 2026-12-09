@@ -37,6 +37,7 @@ MAX_SERVER_ID = 256
 PROPOSAL_LIMIT = "proposal_limit"
 ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 TERMINAL = ("dismissed", "done")
+_INVISIBLE = frozenset({"Cf", "Zl", "Zp"})
 
 
 class ProposalInputError(ValueError):
@@ -71,8 +72,13 @@ def _check_text(name: str, value: object, max_len: int, *, allow_empty: bool = F
     if len(value) > max_len:
         raise ProposalInputError(f"{name}: exceeds {max_len} characters")
     for ch in value:
-        if ch != "\n" and unicodedata.category(ch) == "Cc":
+        cat = unicodedata.category(ch)
+        if ch != "\n" and cat == "Cc":
             raise ProposalInputError(f"{name}: contains a control character")
+        if cat in _INVISIBLE:
+            # bidi overrides, zero-width and line/paragraph separators can make the
+            # text read differently on a terminal than what is stored
+            raise ProposalInputError(f"{name}: contains an invisible or formatting character")
     try:
         value.encode("utf-8")
     except UnicodeEncodeError:

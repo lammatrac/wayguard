@@ -249,10 +249,14 @@ def _cmd_approve(args: argparse.Namespace) -> int:
             _err(f"  {line}")
         return EXIT_INVALID_POLICY
     action = json.loads(args.action)  # already validated by add_action
-    print(f"proposal {prop['id']} (server {prop.get('server_id')!r})")
-    print(f"  goal: {prop.get('goal')}")
-    print(f"add action {args.action_id!r} to {kind} {target!r} in {resolved}:")
-    print(json.dumps(action, indent=2, ensure_ascii=False))
+    # Proposal fields are agent-written and the action may be agent-drafted: show them
+    # escaped (repr / ASCII-only JSON) so newlines, control or bidi characters cannot
+    # fake lines of this prompt.
+    print(f"proposal {prop['id']}, text written by the agent (untrusted, shown escaped):")
+    print(f"  server: {ascii(prop.get('server_id'))}")
+    print(f"  goal: {ascii(prop.get('goal'))}")
+    print(f"add action {ascii(args.action_id)} to {kind} {ascii(target)} in {resolved}:")
+    print(json.dumps(action, indent=2, ensure_ascii=True))
     print("the policy validates with this change.")
     if not _confirm("Add this action and mark the proposal done? [y/N] "):
         _err("not confirmed; nothing written")
@@ -282,14 +286,17 @@ def _cmd_proposals(args: argparse.Namespace) -> int:
         if cmd == "approve":
             return _cmd_approve(args)
         if cmd == "list":
+            # fields are agent-written: ascii() escapes newlines, control and bidi chars
             for d in proposals.list_proposals(root, include_all=args.all):
-                print(f"{d['id']}  {d.get('status')}  {d.get('created_at')}  "
-                      f"{d.get('server_id')}  {str(d.get('goal'))[:60]!r}")  # fmt: skip
+                print(f"{ascii(d.get('id'))}  {ascii(d.get('status'))}  "
+                      f"{ascii(d.get('created_at'))}  {ascii(d.get('server_id'))}  "
+                      f"{ascii(str(d.get('goal'))[:60])}")  # fmt: skip
             return EXIT_OK
         if cmd == "show":
             d = proposals.get_proposal(root, args.id)
+            print("# text written by the agent (untrusted, shown escaped)")
             for key, val in d.items():
-                print(f"{key}: {val}")
+                print(f"{ascii(key)[1:-1]}: {ascii(val)}")
             return EXIT_OK
         new = "dismissed" if cmd == "dismiss" else "done"
         d = proposals.set_status(root, args.id, new)

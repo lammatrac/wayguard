@@ -319,7 +319,9 @@ as `ok`. [S1 §1.4, §2.7]
   server so that a server can be requested), `goal` (≤ 500 characters),
   `reason` (≤ 1,000), and an optional `suggested_action_summary` (≤ 1,000).
   Additional properties are rejected, as are control characters other than
-  `\n`.
+  `\n` and invisible formatting characters (Unicode Cf, Zl, Zp: bidi overrides,
+  zero-width characters, line/paragraph separators). The CLI prints proposal
+  text escaped.
 - Each proposal is written to `proposals/<id>.json` (`0600`) with: `id`,
   `created_at`, `server_id`, `server_known` (bool), the fields above, and
   `status: "pending"`.
