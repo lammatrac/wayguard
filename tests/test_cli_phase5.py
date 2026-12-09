@@ -1,11 +1,15 @@
+import io
 import json
 import stat
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+from tests.test_policy import dump, good
 from wayguard import audit, cli, config, proposals
+from wayguard import policy as policy_mod
 
 
 @pytest.fixture
@@ -122,3 +126,130 @@ def test_dismiss_and_mark_done_terminal(root: Path, capsys: pytest.CaptureFixtur
         for cmd in ("dismiss", "mark-done"):
             assert cli.main(["proposals", cmd, pid]) == cli.EXIT_OPERATIONAL
             assert "terminal" in capsys.readouterr().err
+
+
+# ------------------------------------------------------------- proposals approve
+
+DISK = {"description": "Disk usage", "risk": "read-only", "executable": "/usr/bin/df",
+        "args": ["-h"], "parameters": {}}  # fmt: skip
+
+
+class FakeTTY(io.StringIO):
+    def isatty(self) -> bool:
+        return True
+
+
+@pytest.fixture
+def approve_env(root: Path) -> tuple[str, Path, bytes]:
+    config.ensure_layout(root)
+    path = config.policy_path(root)
+    config.atomic_write(path, dump(good()))
+    return mk(root), path, path.read_bytes()
+
+
+def approve(pid: str, action: object = DISK, *extra: str) -> int:
+    raw = action if isinstance(action, str) else json.dumps(action)
+    return cli.main(["proposals", "approve", pid, "--project", "prod",
+                     "--action-id", "disk", "--action", raw, *extra])  # fmt: skip
+
+
+def backups(path: Path) -> list[Path]:
+    return sorted(path.parent.glob("policy.json.bak-*"))
+
+
+def test_approve_yes_writes_policy_and_marks_done(
+    root: Path, approve_env: tuple[str, Path, bytes], monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:  # fmt: skip
+    pid, path, old = approve_env
+    monkeypatch.setattr("sys.stdin", FakeTTY("y\n"))
+    assert approve(pid) == cli.EXIT_OK
+    out = capsys.readouterr().out
+    assert "find disk usage" in out and '"/usr/bin/df"' in out  # preview shown
+    assert "restart" in out.lower()
+    assert "disk" in policy_mod.parse_policy(path.read_bytes()).servers["prod"].actions
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    [bak] = backups(path)
+    assert bak.read_bytes() == old and stat.S_IMODE(bak.stat().st_mode) == 0o600
+    assert proposals.get_proposal(root, pid)["status"] == "done"
+
+
+@pytest.mark.parametrize("answer", ["n\n", "\n", "yes please\n", ""])
+def test_approve_not_confirmed_changes_nothing(
+    root: Path, approve_env: tuple[str, Path, bytes], monkeypatch: pytest.MonkeyPatch,
+    answer: str,
+) -> None:  # fmt: skip
+    pid, path, old = approve_env
+    monkeypatch.setattr("sys.stdin", FakeTTY(answer))
+    assert approve(pid) == cli.EXIT_OPERATIONAL
+    assert path.read_bytes() == old and backups(path) == []
+    assert proposals.get_proposal(root, pid)["status"] == "pending"
+
+
+def test_approve_requires_tty(
+    root: Path, approve_env: tuple[str, Path, bytes], monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:  # fmt: skip
+    pid, path, old = approve_env
+    monkeypatch.setattr("sys.stdin", io.StringIO("y\n"))
+    assert approve(pid) == cli.EXIT_DENIED
+    assert "terminal" in capsys.readouterr().err
+    assert path.read_bytes() == old
+    assert proposals.get_proposal(root, pid)["status"] == "pending"
+
+
+@pytest.mark.parametrize(
+    "action", ["{bad", {**DISK, "executable": "/bin/sh"}, {**DISK, "args": "x"}]
+)
+def test_approve_invalid_action(
+    root: Path, approve_env: tuple[str, Path, bytes], monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], action: object,
+) -> None:  # fmt: skip
+    pid, path, old = approve_env
+    monkeypatch.setattr("sys.stdin", FakeTTY("y\n"))
+    assert approve(pid, action) == cli.EXIT_INVALID_POLICY
+    assert "policy invalid" in capsys.readouterr().err
+    assert path.read_bytes() == old
+    assert proposals.get_proposal(root, pid)["status"] == "pending"
+
+
+def test_approve_terminal_or_unknown_proposal(
+    root: Path, approve_env: tuple[str, Path, bytes], monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    pid, path, old = approve_env
+    monkeypatch.setattr("sys.stdin", FakeTTY("y\n"))
+    assert cli.main(["proposals", "dismiss", pid]) == 0
+    assert approve(pid) == cli.EXIT_OPERATIONAL
+    assert approve("11111111-1111-4111-8111-111111111111") == cli.EXIT_DENIED
+    assert approve("../policy") == cli.EXIT_DENIED
+    assert path.read_bytes() == old
+
+
+def test_approve_aborts_if_policy_changed_while_waiting(
+    root: Path, approve_env: tuple[str, Path, bytes], monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:  # fmt: skip
+    pid, path, _ = approve_env
+    edited = dump({**good(), "templates": {}})
+
+    class EditingTTY(FakeTTY):
+        def readline(self, *a: Any) -> str:
+            config.atomic_write(path, edited)  # someone edits the file during the prompt
+            return "y\n"
+
+    monkeypatch.setattr("sys.stdin", EditingTTY())
+    assert approve(pid) == cli.EXIT_OPERATIONAL
+    assert "changed" in capsys.readouterr().err
+    assert path.read_bytes() == edited and backups(path) == []
+    assert proposals.get_proposal(root, pid)["status"] == "pending"
+
+
+def test_approve_requires_one_target(root: Path, approve_env: tuple[str, Path, bytes]) -> None:
+    pid, _, _ = approve_env
+    with pytest.raises(SystemExit) as e:
+        cli.main(["proposals", "approve", pid, "--action-id", "disk", "--action", "{}"])
+    assert e.value.code == 2
+    with pytest.raises(SystemExit) as e:
+        cli.main(["proposals", "approve", pid, "--project", "prod", "--host", "prod-host",
+                  "--action-id", "disk", "--action", "{}"])  # fmt: skip
+    assert e.value.code == 2

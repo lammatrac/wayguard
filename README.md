@@ -89,7 +89,7 @@ The agent sees five tools:
 | `propose_action` | Requests a new action for human review; never executes anything. |
 | `get_policy_status` | Policy validity, and whether the file changed since the server loaded it. |
 
-When the agent needs a diagnostic that is not allowed, it files a proposal. Review it with `wayguard-mcp proposals list` / `proposals show <ID>`; if appropriate, add a bounded action to the policy by hand, validate, restart the agent, and run `proposals mark-done <ID>` (or `proposals dismiss <ID>`). See Section 3.9.
+When the agent needs a diagnostic that is not allowed, it files a proposal. Review it with `wayguard-mcp proposals list` / `proposals show <ID>`; if appropriate, add a bounded action with `proposals approve <ID> --project P --action-id A --action '<JSON>'` (or by hand, then `proposals mark-done <ID>`), restart the agent, or run `proposals dismiss <ID>`. See Section 3.9.
 
 Day-to-day commands: `wayguard-mcp doctor` (health check, including whether each alias resolves), `wayguard-mcp audit tail --limit 20` (what was run; metadata only), `wayguard-mcp audit prune --older-than 30`. If every call returns `denied` with `policy_invalid`, the policy is missing, invalid, or has unsafe permissions; `doctor` or `get_policy_status` explains why. `init` blocks direct `ssh` in Claude Code automatically (Section 3.10); `wayguard-mcp claude-guard status` checks it and `claude-guard install` re-applies it (for example after upgrading or moving the install). Other clients need their own equivalent, or the agent can bypass WayGuard.
 
@@ -243,7 +243,7 @@ The implementation should be modular, with at least these components:
 - `redaction`: conservative secret-pattern redaction.
 - `audit`: append-only metadata logging with restrictive permissions.
 - `proposals`: create/list/show proposals; no execution or approval in MCP.
-- `cli`: `serve`, `init`, `doctor`, `policy validate`, `actions list`, `proposals list/show/dismiss/mark-done`, and `audit tail/prune` operations.
+- `cli`: `serve`, `init`, `doctor`, `policy validate`, `actions list`, `proposals list/show/dismiss/mark-done/approve`, and `audit tail/prune` operations.
 - `mcp_server`: register the client-neutral tool surface.
 
 Pin supported dependency ranges and commit a lock file. Do not execute network-fetched code or auto-install dependencies at server startup. Do not use `shell=True` for local process creation. All external processes must use explicit argument arrays.
@@ -438,6 +438,7 @@ wayguard-mcp proposals list [--all]
 wayguard-mcp proposals show PROPOSAL_ID
 wayguard-mcp proposals dismiss PROPOSAL_ID
 wayguard-mcp proposals mark-done PROPOSAL_ID
+wayguard-mcp proposals approve PROPOSAL_ID (--project ID | --host ID) --action-id ID --action JSON
 wayguard-mcp audit tail [--limit N]
 wayguard-mcp audit prune --older-than DAYS
 ```
@@ -448,10 +449,10 @@ Required behavior:
 - `init`: creates the configuration directory and a restrictive example policy. It must not add real servers or permissions automatically. When Claude Code is installed (its config directory exists) and `--no-claude-guard` is not given, it also performs `claude-guard install`, even when the policy already exists.
 - `claude-guard install`: idempotently adds the direct-SSH `PreToolUse` hook and deny rules to Claude Code's user `settings.json`, preserving every other setting and saving a timestamped backup when it changes the file. Refuses to touch an invalid JSON file. `uninstall` removes exactly what `install` added; `status` exits 0 only when the hook (pointing at this install) and all deny rules are present.
 - `hook claude-pretooluse`: the hook itself; reads Claude Code's hook JSON from stdin and denies Bash commands that reach a remote host. Fails closed on malformed input.
-- `doctor`: checks the Python version, the trusted OpenSSH binary, configuration paths and modes, and policy validity, entirely offline. For each configured alias it runs `ssh -G` and reports only `resolvable: yes/no` (the output of `ssh -G` is discarded, never printed or logged). Exit code is 0 when all checks pass.
+- `doctor`: checks the Python version, the trusted OpenSSH binary, configuration paths and modes, and policy validity, entirely offline. It prints the policy file path (`info policy file: ...`). For each configured alias it runs `ssh -G` and reports only `resolvable: yes/no` (the output of `ssh -G` is discarded, never printed or logged). Exit code is 0 when all checks pass.
 - `policy validate`: validates schema and semantic/security constraints without executing remote operations.
 - `actions list`: displays actions configured by the human.
-- `proposals list/show/dismiss/mark-done`: human review only. `list` shows pending proposals (`--all` also shows dismissed and done ones); `dismiss` and `mark-done` are terminal. These are not available through MCP.
+- `proposals list/show/dismiss/mark-done`: human review only. `list` shows pending proposals (`--all` also shows dismissed and done ones); `dismiss` and `mark-done` are terminal. `approve` adds one action that you supply on the command line to `projects.ID.actions` or `hosts.ID.actions`, validates the whole policy, shows a preview, and writes only after you answer `y` at an interactive prompt (it refuses when stdin is not a terminal, so an agent's shell tool cannot approve). It keeps a `policy.json.bak-<timestamp>` copy and marks the proposal done. The action never comes from the proposal text. These are not available through MCP.
 - `audit tail`: displays metadata. Raw command output is not recorded by default. `audit prune --older-than DAYS` (DAYS at least 1) removes older lines and prints how many were removed.
 
 Exit codes must distinguish success, invalid policy, denied action, operational error, and internal error. Error messages must be useful but must not disclose secrets, environment variables, private key paths unless explicitly requested by the local human CLI, or raw SSH config.
@@ -825,12 +826,17 @@ For example, the agent may need to inspect a different log file or filter a part
    ```
 
 3. Decide whether the requested information is actually required and whether it could contain secrets or personal data.
-4. If appropriate, manually add a named action to `policy.json`. Define a fixed executable and argument layout; add exact paths or enum choices; set strict parameter limits, a timeout, and an output cap.
-5. Run the policy validator:
+4. If appropriate, add a named action. Define a fixed executable and argument layout; add exact paths or enum choices; set strict parameter limits, a timeout, and an output cap. Either:
+   - run `approve` (you may ask the agent to draft this command; read the action JSON before confirming):
 
-   ```bash
-   wayguard-mcp policy validate
-   ```
+     ```bash
+     wayguard-mcp proposals approve PROPOSAL_ID --project PROJECT_ID --action-id ACTION_ID \
+       --action '{"description": "...", "risk": "read-only", "executable": "/usr/bin/...", "args": [...], "parameters": {}}'
+     ```
+
+     It validates the resulting policy, shows a preview, asks `[y/N]`, keeps a backup, and marks the proposal done. Use `--host HOST_ID` instead of `--project` for an action every project on that host should get. Actions in templates or new shared parameters still need a manual edit.
+   - or edit `policy.json` by hand (`doctor` prints its path), run `wayguard-mcp policy validate`, then `wayguard-mcp proposals mark-done PROPOSAL_ID`.
+5. Check the result with `wayguard-mcp actions list --server PROJECT_ID`.
 
 6. Restart or reload the MCP server as documented by the implementation and confirm that the new action appears in `actions list`.
 7. Only then ask the agent to run the named action.
@@ -921,6 +927,6 @@ Removing the MCP configuration does not revoke an SSH key on a server. Revoke th
 |---|---|
 | 0 | success |
 | 1 | internal error (unexpected exception; no details printed) |
-| 2 | invalid policy (argparse usage errors also exit 2) |
-| 3 | denied (policy permission refusal or missing policy, unknown server, malformed or unknown proposal ID) |
-| 4 | operational error (I/O failure, `init` refusing to overwrite without `--force`, changing an already dismissed/done proposal, `doctor` finding a missing ssh binary or bad modes) |
+| 2 | invalid policy, including a policy that `approve` would make invalid (argparse usage errors also exit 2) |
+| 3 | denied (policy permission refusal or missing policy, unknown server, malformed or unknown proposal ID, `approve` without an interactive terminal) |
+| 4 | operational error (I/O failure, `init` refusing to overwrite without `--force`, changing an already dismissed/done proposal, `approve` not confirmed or the policy changed during the prompt, `doctor` finding a missing ssh binary or bad modes) |

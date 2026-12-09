@@ -107,6 +107,7 @@ def run_doctor(
     if not _check_modes(root, out):
         code = code or EXIT_OPERATIONAL
 
+    out(f"info policy file: {config.policy_path(root)}")
     pol: policy_mod.Policy | None = None
     try:
         pol = policy_mod.load_policy(root)

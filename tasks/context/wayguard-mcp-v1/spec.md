@@ -355,8 +355,10 @@ as `ok`. [S1 §1.4, §2.7]
 ### REQ-014 — CLI
 
 `wayguard-mcp serve|init|doctor|policy validate|actions list [--server ID]|proposals list|proposals show ID|audit tail [--limit N]`,
-plus `audit prune --older-than DAYS`, `proposals dismiss ID` and
-`proposals mark-done ID`.
+plus `audit prune --older-than DAYS`, `proposals dismiss ID`,
+`proposals mark-done ID` and `proposals approve ID (--project ID | --host ID)
+--action-id ID --action JSON` (human-only: needs a TTY and a `y` confirmation;
+the action comes from the command line, never from the proposal).
 
 - **`init`:** Creates the layout and writes a sample policy with
   `servers: {}`. It refuses to overwrite an existing policy unless `--force` is

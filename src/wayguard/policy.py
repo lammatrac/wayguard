@@ -886,3 +886,44 @@ def policy_changed_since_load(policy: Policy) -> bool:
     except OSError:
         return True
     return current != policy.sha256
+
+
+def _strict_json(text: str | bytes, label: str) -> Any:
+    try:
+        raw = text.decode("utf-8") if isinstance(text, bytes) else text
+        return json.loads(raw, object_pairs_hook=_reject_pairs, parse_constant=_reject_constant)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        raise PolicyInvalidError([f"{label}: not valid JSON"]) from None
+
+
+def add_action(
+    data: bytes,
+    kind: Literal["project", "host"],
+    target_id: str,
+    action_id: str,
+    action_json: str,
+) -> bytes:
+    """Return ``data`` with ``action_json`` added as ``<kind>s.<target_id>.actions.<action_id>``.
+
+    Used only by the human-run ``proposals approve`` command; the action text comes from
+    the command line, never from a proposal. Pure: no file is read or written. The result
+    is fully validated with ``parse_policy``; any problem raises ``PolicyInvalidError``.
+    """
+    action = _strict_json(action_json, "--action")
+    if not isinstance(action, dict):
+        raise PolicyInvalidError(["--action: must be a JSON object"])
+    doc = _strict_json(data, "$")
+    section = doc.get(f"{kind}s") if isinstance(doc, dict) else None
+    entry = section.get(target_id) if isinstance(section, dict) else None
+    if not isinstance(entry, dict):
+        raise PolicyInvalidError([f"{kind}s.{_safe_key(target_id)}: unknown {kind}"])
+    actions = entry.setdefault("actions", {})
+    path = f"{kind}s.{_safe_key(target_id)}.actions"
+    if not isinstance(actions, dict):
+        raise PolicyInvalidError([f"{path}: must be an object"])
+    if action_id in actions:
+        raise PolicyInvalidError([f"{path}.{_safe_key(action_id)}: action id already exists"])
+    actions[action_id] = action
+    out = (json.dumps(doc, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    parse_policy(out)
+    return out

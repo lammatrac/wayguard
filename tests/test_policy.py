@@ -1320,3 +1320,53 @@ def test_starter_expands_to_v1_commands() -> None:
         assert a.executable == raw["executable"], aid
         assert list(a.args) == raw["args"], aid
         assert {k: _spec_as_v1(v) for k, v in a.parameters.items()} == raw["parameters"], aid
+
+
+# ------------------------------------------------------------- add_action (proposals approve)
+
+NEW_ACTION = {
+    "description": "Disk usage",
+    "risk": "read-only",
+    "executable": "/usr/bin/df",
+    "args": ["-h"],
+    "parameters": {},
+}
+
+
+def test_add_action_to_project_and_host() -> None:
+    out = policy.add_action(dump(good()), "project", "prod", "disk", json.dumps(NEW_ACTION))
+    doc = json.loads(out)
+    assert doc["projects"]["prod"]["actions"]["disk"] == NEW_ACTION
+    assert doc["projects"]["prod"]["actions"]["tail"] == action(good())  # rest is kept
+    assert "disk" in parse_policy(out).servers["prod"].actions
+    # host without an "actions" key gets one
+    out = policy.add_action(dump(good()), "host", "prod-host", "disk", json.dumps(NEW_ACTION))
+    assert json.loads(out)["hosts"]["prod-host"]["actions"] == {"disk": NEW_ACTION}
+    assert "disk" in parse_policy(out).servers["prod"].actions
+
+
+@pytest.mark.parametrize(
+    ("kind", "target", "aid", "raw", "needle"),
+    [
+        ("project", "nope", "disk", json.dumps(NEW_ACTION), "unknown project"),
+        ("host", "nope", "disk", json.dumps(NEW_ACTION), "unknown host"),
+        ("project", "prod", "tail", json.dumps(NEW_ACTION), "already exists"),
+        ("project", "prod", "disk", "[1]", "must be a JSON object"),
+        ("project", "prod", "disk", "{bad", "not valid JSON"),
+        ("project", "prod", "disk", '{"risk": "a", "risk": "b"}', "not valid JSON"),
+        ("project", "prod", "disk", json.dumps({**NEW_ACTION, "executable": "/bin/sh"}), "projects.prod"),
+        ("project", "prod", "disk", json.dumps({**NEW_ACTION, "extra": 1}), "projects.prod"),
+    ],
+)  # fmt: skip
+def test_add_action_rejects(kind: Any, target: str, aid: str, raw: str, needle: str) -> None:
+    with pytest.raises(PolicyInvalidError) as e:
+        policy.add_action(dump(good()), kind, target, aid, raw)
+    assert any(needle in line for line in e.value.errors), e.value.errors
+
+
+def test_add_action_rejects_duplicate_id_from_host() -> None:
+    d = good()
+    d["hosts"]["prod-host"]["actions"] = {"disk": NEW_ACTION}
+    with pytest.raises(PolicyInvalidError) as e:
+        policy.add_action(dump(d), "project", "prod", "disk", json.dumps(NEW_ACTION))
+    assert any("duplicate action id" in line for line in e.value.errors)

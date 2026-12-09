@@ -1,9 +1,11 @@
 """Command-line entry point."""
 
 import argparse
+import json
 import sys
 from collections.abc import Sequence
 from datetime import UTC, datetime
+from typing import Literal
 
 from wayguard import __version__, audit, claude_guard, config, doctor, proposals
 from wayguard import policy as policy_mod
@@ -81,6 +83,17 @@ def build_parser() -> argparse.ArgumentParser:
     ):
         pp = prop_sub.add_parser(name, help=helptext)
         pp.add_argument("id", metavar="ID")
+    ap = prop_sub.add_parser(
+        "approve",
+        help="add an action you wrote to the policy and mark the proposal done "
+        "(asks for confirmation; needs an interactive terminal)",
+    )
+    ap.add_argument("id", metavar="ID")
+    target = ap.add_mutually_exclusive_group(required=True)
+    target.add_argument("--project", metavar="PROJECT", help="add to projects.PROJECT.actions")
+    target.add_argument("--host", metavar="HOST", help="add to hosts.HOST.actions")
+    ap.add_argument("--action-id", required=True, metavar="ACTION_ID")
+    ap.add_argument("--action", required=True, metavar="JSON", help="the action as a JSON object")
     return parser
 
 
@@ -204,10 +217,70 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _confirm(prompt: str) -> bool:
+    try:
+        return input(prompt).strip().lower() in ("y", "yes")
+    except EOFError:
+        return False
+
+
+def _cmd_approve(args: argparse.Namespace) -> int:
+    """Human-only: the TTY check and prompt keep an agent's shell (no TTY) from approving."""
+    if not sys.stdin.isatty():
+        _err("approve needs an interactive terminal; run it yourself and confirm the prompt")
+        return EXIT_DENIED
+    root = default_root()
+    prop = proposals.get_proposal(root, args.id)
+    if prop.get("status") != "pending":
+        raise proposals.ProposalStateError("proposal is already in a terminal state")
+    kind: Literal["project", "host"] = "project" if args.project is not None else "host"
+    target = args.project if args.project is not None else args.host
+    try:
+        resolved = config.check_policy_file(config.policy_path(root), root)
+    except config.PolicyPermissionError as e:
+        _err(f"policy refused: {e}")
+        return EXIT_DENIED
+    old = resolved.read_bytes()
+    try:
+        new = policy_mod.add_action(old, kind, target, args.action_id, args.action)
+    except policy_mod.PolicyInvalidError as e:
+        _err("policy invalid after this change; nothing written:")
+        for line in e.errors:
+            _err(f"  {line}")
+        return EXIT_INVALID_POLICY
+    action = json.loads(args.action)  # already validated by add_action
+    print(f"proposal {prop['id']} (server {prop.get('server_id')!r})")
+    print(f"  goal: {prop.get('goal')}")
+    print(f"add action {args.action_id!r} to {kind} {target!r} in {resolved}:")
+    print(json.dumps(action, indent=2, ensure_ascii=False))
+    print("the policy validates with this change.")
+    if not _confirm("Add this action and mark the proposal done? [y/N] "):
+        _err("not confirmed; nothing written")
+        return EXIT_OPERATIONAL
+    if resolved.read_bytes() != old:
+        _err("policy changed while waiting for confirmation; nothing written, run again")
+        return EXIT_OPERATIONAL
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+    backup = resolved.with_name(f"{resolved.name}.bak-{stamp}")
+    config.atomic_write(backup, old)
+    config.atomic_write(resolved, new)
+    print(f"policy updated (previous version saved to {backup})")
+    try:
+        proposals.set_status(root, prop["id"], "done")
+    except (proposals.ProposalStateError, proposals.ProposalNotFoundError):
+        _err("action added, but the proposal changed meanwhile and was not marked done")
+        return EXIT_OPERATIONAL
+    print(f"{prop['id']}: done")
+    print("restart Claude Code (or reconnect the wayguard MCP server) to load the new policy")
+    return EXIT_OK
+
+
 def _cmd_proposals(args: argparse.Namespace) -> int:
     root = default_root()
     cmd = args.proposals_command
     try:
+        if cmd == "approve":
+            return _cmd_approve(args)
         if cmd == "list":
             for d in proposals.list_proposals(root, include_all=args.all):
                 print(f"{d['id']}  {d.get('status')}  {d.get('created_at')}  "

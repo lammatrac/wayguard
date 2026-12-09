@@ -79,6 +79,20 @@ def test_missing_root_reports_and_fails(tmp_path: Path) -> None:
     assert run(tmp_path / "nope", fake_ssh(tmp_path), lines) != 0
 
 
+@pytest.mark.parametrize("data", [None, b"{}"])
+def test_prints_policy_path(tmp_path: Path, data: bytes | None) -> None:
+    root = make_root(tmp_path, data)
+    lines: list[str] = []
+    run(root, fake_ssh(tmp_path), lines)
+    assert f"info policy file: {config.policy_path(root)}" in lines
+
+
+def test_prints_policy_path_when_missing(tmp_path: Path) -> None:
+    lines: list[str] = []
+    run(tmp_path / "nope", fake_ssh(tmp_path), lines)
+    assert f"info policy file: {tmp_path / 'nope' / 'policy.json'}" in lines
+
+
 def test_cli_doctor_wired(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     root = make_root(tmp_path)
     monkeypatch.setattr(cli, "default_root", lambda: root)
