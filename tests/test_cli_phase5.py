@@ -116,6 +116,35 @@ def test_show_and_list_escape_stored_text(root: Path, capsys: pytest.CaptureFixt
     assert "untrusted" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize(
+    "stored", ["x\nstatus: done", "11111111-1111-4111-8111-111111111111", None]
+)
+def test_stored_id_must_match_filename(
+    root: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], stored: object
+) -> None:
+    config.ensure_layout(root)
+    config.atomic_write(config.policy_path(root), dump(good()))
+    pid, other = mk(root), mk(root)
+    path = config.proposals_dir(root) / f"{pid}.json"
+    d = json.loads(path.read_text())
+    d["id"] = other if stored == "11111111-1111-4111-8111-111111111111" else stored
+    path.write_text(json.dumps(d))
+    monkeypatch.setattr("sys.stdin", FakeTTY("y\n"))
+    for cmd in (["show", pid], ["dismiss", pid], ["mark-done", pid]):
+        assert cli.main(["proposals", *cmd]) == cli.EXIT_DENIED
+    assert approve(pid) == cli.EXIT_DENIED
+    assert cli.main(["proposals", "list", "--all"]) == 0
+    out = capsys.readouterr().out
+    assert pid not in out and "status: done" not in out.splitlines()
+    assert proposals.get_proposal(root, other)["status"] == "pending"  # not marked by mistake
+    assert (
+        "disk"
+        not in policy_mod.parse_policy(config.policy_path(root).read_bytes())
+        .servers["prod"]
+        .actions
+    )
+
+
 def test_show_rejects_traversal_and_bad_ids(root: Path, capsys: pytest.CaptureFixture[str]) -> None:
     config.ensure_layout(root)
     (root / "policy.json").write_text("{}")

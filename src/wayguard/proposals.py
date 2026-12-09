@@ -116,6 +116,10 @@ def _read(path: Path) -> dict[str, Any]:
         data = json.loads(f.read().decode("utf-8"))
     if not isinstance(data, dict):
         raise ValueError("not an object")
+    if data.get("id") != path.stem:
+        # the file is editable outside this module; a stored id that differs from the
+        # (validated) filename must not be shown or acted on
+        raise ValueError("stored id does not match the file name")
     return data
 
 

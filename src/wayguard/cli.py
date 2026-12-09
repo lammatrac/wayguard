@@ -252,7 +252,7 @@ def _cmd_approve(args: argparse.Namespace) -> int:
     # Proposal fields are agent-written and the action may be agent-drafted: show them
     # escaped (repr / ASCII-only JSON) so newlines, control or bidi characters cannot
     # fake lines of this prompt.
-    print(f"proposal {prop['id']}, text written by the agent (untrusted, shown escaped):")
+    print(f"proposal {args.id}, text written by the agent (untrusted, shown escaped):")
     print(f"  server: {ascii(prop.get('server_id'))}")
     print(f"  goal: {ascii(prop.get('goal'))}")
     print(f"add action {ascii(args.action_id)} to {kind} {ascii(target)} in {resolved}:")
@@ -270,11 +270,11 @@ def _cmd_approve(args: argparse.Namespace) -> int:
     config.atomic_write(resolved, new)
     print(f"policy updated (previous version saved to {backup})")
     try:
-        proposals.set_status(root, prop["id"], "done")
+        proposals.set_status(root, args.id, "done")
     except (proposals.ProposalStateError, proposals.ProposalNotFoundError):
         _err("action added, but the proposal changed meanwhile and was not marked done")
         return EXIT_OPERATIONAL
-    print(f"{prop['id']}: done")
+    print(f"{args.id}: done")
     print("restart Claude Code (or reconnect the wayguard MCP server) to load the new policy")
     return EXIT_OK
 
@@ -299,8 +299,8 @@ def _cmd_proposals(args: argparse.Namespace) -> int:
                 print(f"{ascii(key)[1:-1]}: {ascii(val)}")
             return EXIT_OK
         new = "dismissed" if cmd == "dismiss" else "done"
-        d = proposals.set_status(root, args.id, new)
-        print(f"{d['id']}: {d['status']}")
+        proposals.set_status(root, args.id, new)
+        print(f"{args.id}: {new}")
         return EXIT_OK
     except proposals.InvalidProposalIdError:
         _err("invalid proposal id")
