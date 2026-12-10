@@ -14,7 +14,7 @@ import json
 import posixpath
 import re
 import unicodedata
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -927,3 +927,141 @@ def add_action(
     out = (json.dumps(doc, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     parse_policy(out)
     return out
+
+
+@dataclass(frozen=True)
+class ServerPlan:
+    """What ``add-server`` will use: templates to list, ones skipped, variables to ask for."""
+
+    use: tuple[str, ...]
+    skipped: tuple[str, ...]  # already in the host's `use` (listing twice is an error)
+    missing_vars: tuple[str, ...]
+    list_vars: tuple[str, ...] = ()  # referenced as `"$v"` enum values: need a list
+
+
+def _object(doc: Any, key: str) -> dict[str, Any]:
+    section = doc.get(key) if isinstance(doc, dict) else None
+    return section if isinstance(section, dict) else {}
+
+
+def plan_server(
+    data: bytes,
+    host_id: str,
+    use: Sequence[str],
+    given_vars: Mapping[str, str],
+    new_host_vars: Mapping[str, str] | None = None,
+) -> ServerPlan:
+    """Work out which of ``use`` to list and which variables still need a value.
+
+    Used only by the human-run ``add-server`` command. Pure. A variable needs a value when
+    a chosen template's actions reference it and no template default, host ``vars``
+    (``new_host_vars`` for a host not yet in the policy) or ``given_vars`` provides it.
+    """
+    doc = _strict_json(data, "$")
+    templates = _object(doc, "templates")
+    shared = _object(doc, "parameters")
+    host = _object(doc, "hosts").get(host_id)
+    host = host if isinstance(host, dict) else {}
+    raw_use = host.get("use")
+    host_use: list[Any] = raw_use if isinstance(raw_use, list) else []
+    host_vars = new_host_vars if new_host_vars is not None else host.get("vars")
+    errors = [f"templates.{_safe_key(t)}: unknown template" for t in use if t not in templates]
+    if errors:
+        raise PolicyInvalidError(errors)
+    chosen = tuple(dict.fromkeys(t for t in use if t not in host_use))
+    skipped = tuple(dict.fromkeys(t for t in use if t in host_use))
+    refs: set[str] = set()
+    lists: set[str] = set()
+    missing: set[str] = set()
+    outer = set(host_vars or {}) | set(given_vars)
+    for tid in chosen:
+        tmpl = templates[tid] if isinstance(templates[tid], dict) else {}
+        actions = _object(tmpl, "actions")
+        trefs = _var_refs(actions, shared)
+        refs |= trefs
+        lists |= _list_var_refs(actions, shared)
+        # A template's defaults are seen only by its own actions (as in _expand_project).
+        missing |= trefs - set(_object(tmpl, "vars")) - outer
+    unused = [f"--var {_safe_key(k)}: not used by the chosen templates" for k in given_vars
+              if k not in refs]  # fmt: skip
+    if unused:
+        raise PolicyInvalidError(unused)
+    return ServerPlan(use=chosen, skipped=skipped, missing_vars=tuple(sorted(missing)),
+                      list_vars=tuple(sorted(lists)))  # fmt: skip
+
+
+def _list_var_refs(actions: Mapping[str, Any], shared: Mapping[str, Any]) -> set[str]:
+    """Names referenced as `"$v"` enum values: these must be lists."""
+    out: set[str] = set()
+    for a in actions.values():
+        params = a.get("parameters") if isinstance(a, dict) else None
+        for spec in params.values() if isinstance(params, dict) else ():
+            if isinstance(spec, str):
+                spec = shared.get(spec)
+            if isinstance(spec, dict) and isinstance(spec.get("values"), str):
+                m = LIST_VAR_RE.match(spec["values"])
+                if m:
+                    out.add(m.group(1))
+    return out
+
+
+def add_server(
+    data: bytes,
+    project_id: str,
+    *,
+    host_id: str,
+    project: Mapping[str, Any],
+    new_host: Mapping[str, Any] | None = None,
+) -> bytes:
+    """Return ``data`` with ``projects.<project_id>`` (and ``hosts.<host_id>`` if new) added.
+
+    Used only by the human-run ``add-server`` command. Pure: no file is read or written.
+    The result is fully validated with ``parse_policy``; any problem raises
+    ``PolicyInvalidError``.
+    """
+    doc = _strict_json(data, "$")
+    if not isinstance(doc, dict):
+        raise PolicyInvalidError(["$: must be an object"])
+    hosts = doc.get("hosts")
+    projects = doc.get("projects")
+    if not isinstance(hosts, dict) or not isinstance(projects, dict):
+        raise PolicyInvalidError(["$: hosts and projects must be objects"])
+    hpath = f"hosts.{_safe_key(host_id)}"
+    if new_host is not None:
+        if host_id in hosts:
+            raise PolicyInvalidError([f"{hpath}: host already exists"])
+        hosts[host_id] = dict(new_host)
+    elif host_id not in hosts:
+        raise PolicyInvalidError([f"{hpath}: unknown host"])
+    if project_id in projects:
+        raise PolicyInvalidError([f"projects.{_safe_key(project_id)}: project already exists"])
+    projects[project_id] = dict(project)
+    out = (json.dumps(doc, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    parse_policy(out)
+    return out
+
+
+def describe_policy(data: bytes) -> dict[str, Any]:
+    """What ``add-server --describe`` shows: ids, descriptions and template variables.
+
+    Safe for an agent: never includes a host's connection alias. Validates first and
+    raises ``PolicyInvalidError`` on an invalid policy.
+    """
+    parse_policy(data)
+    doc = _strict_json(data, "$")
+    shared = _object(doc, "parameters")
+    hosts = {
+        hid: {"description": h.get("description"), "use": list(h.get("use") or [])}
+        for hid, h in _object(doc, "hosts").items()
+    }
+    templates: dict[str, Any] = {}
+    for tid, t in _object(doc, "templates").items():
+        defaults = set(_object(t, "vars"))
+        refs = _var_refs(_object(t, "actions"), shared)
+        templates[tid] = {
+            "description": t.get("description"),
+            "needs": sorted(refs - defaults),
+            "defaults": sorted(refs & defaults),
+            "lists": sorted(_list_var_refs(_object(t, "actions"), shared)),
+        }
+    return {"hosts": hosts, "templates": templates, "projects": list(_object(doc, "projects"))}

@@ -65,8 +65,10 @@ HUMAN_GUIDANCE = (
 HUMAN_ONLY_SUBCOMMANDS = (
     ("proposals", "approve"), ("proposals", "dismiss"), ("proposals", "mark-done"),
     ("policy", "install-system"), ("init",), ("claude-guard", "install"),
-    ("claude-guard", "uninstall"), ("audit", "prune"),
+    ("claude-guard", "uninstall"), ("audit", "prune"), ("add-server",),
 )  # fmt: skip
+# The one exact argument list of a human-only subcommand an agent may run.
+READ_ONLY_ADD_SERVER = ("add-server", "--describe")
 SETTINGS_NAMES = frozenset({"settings.json", "settings.local.json"})
 
 
@@ -130,7 +132,8 @@ def _tokens(text: str) -> list[str]:
 
 
 HUMAN_ONLY_FALLBACK = re.compile(
-    r"wayguard(-mcp)?\b.*\b(approve|dismiss|mark-done|install-system|init|install|uninstall|prune)\b",
+    r"wayguard(-mcp)?\b.*\b(approve|dismiss|mark-done|install-system|init|install|uninstall|prune"
+    r"|add-server)\b",
     re.DOTALL,
 )
 
@@ -158,6 +161,8 @@ def _check_human_only(words: list[str]) -> None:
     args = _wayguard_args(words)
     if args is None:
         return
+    if args == list(READ_ONLY_ADD_SERVER):
+        return  # the only agent-safe form: lists ids and variables, never writes
     positional = tuple(a for a in args if not a.startswith("-"))
     for sub in HUMAN_ONLY_SUBCOMMANDS:
         if positional[: len(sub)] == sub:

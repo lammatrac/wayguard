@@ -1383,3 +1383,182 @@ def test_load_policy_prefers_system_policy(tmp_path: Path, system_policy: Path) 
     write_system(system_policy, dump(good()))
     p = policy.load_policy(root)
     assert set(p.servers) == {"prod"} and p.path == system_policy
+
+
+# ---- add-server helpers ----
+
+
+def with_templates() -> dict[str, Any]:
+    d = good()
+    d["templates"] = {
+        "wp": {
+            "description": "WordPress",
+            "actions": {
+                "debug_tail": {
+                    "description": "Tail debug log",
+                    "risk": "read-only",
+                    "executable": "/usr/bin/tail",
+                    "args": ["-n", "5", "--", "${project_dir}/debug.log"],
+                    "parameters": {},
+                },
+            },
+        },
+        "nginx": {
+            "description": "Nginx",
+            "vars": {"nginx_log": "/var/log/nginx/error.log"},
+            "actions": {
+                "nginx_tail": {
+                    "description": "Tail nginx log",
+                    "risk": "read-only",
+                    "executable": "/usr/bin/tail",
+                    "args": ["-n", "5", "--", "${nginx_log}"],
+                    "parameters": {},
+                },
+            },
+        },
+    }
+    return d
+
+
+SITE = {"enabled": True, "host": "new-host", "use": ["wp"], "vars": {"project_dir": "/srv/x"}}
+
+
+def test_add_server_new_host_and_project() -> None:
+    old = with_templates()
+    out = policy.add_server(
+        dump(old), "site", host_id="new-host", project=SITE, new_host={"ssh_alias": "new-debug"}
+    )
+    p = parse_policy(out)
+    assert "debug_tail" in p.servers["site"].actions
+    assert p.servers["site"].ssh_alias == "new-debug"
+    d = json.loads(out)
+    assert d["projects"]["prod"] == old["projects"]["prod"]
+    assert d["templates"] == old["templates"]
+
+
+def test_add_server_existing_host() -> None:
+    proj = {**SITE, "host": "prod-host"}
+    out = policy.add_server(dump(with_templates()), "site", host_id="prod-host", project=proj)
+    assert parse_policy(out).servers["site"].ssh_alias == "prod-debug"
+
+
+@pytest.mark.parametrize(
+    ("pid", "host_id", "new_host"),
+    [
+        ("prod", "new-host", {"ssh_alias": "new-debug"}),  # project exists
+        ("site", "prod-host", {"ssh_alias": "new-debug"}),  # host exists but new_host given
+        ("site", "new-host", None),  # unknown host
+    ],
+)
+def test_add_server_rejects_conflicts(
+    pid: str, host_id: str, new_host: dict[str, Any] | None
+) -> None:
+    proj = {**SITE, "host": host_id}
+    with pytest.raises(PolicyInvalidError):
+        policy.add_server(
+            dump(with_templates()), pid, host_id=host_id, project=proj, new_host=new_host
+        )
+
+
+def test_add_server_invalid_var_value() -> None:
+    proj = {**SITE, "vars": {"project_dir": "/srv/x\n"}}
+    with pytest.raises(PolicyInvalidError):
+        policy.add_server(
+            dump(with_templates()), "site", host_id="new-host", project=proj,
+            new_host={"ssh_alias": "new-debug"},
+        )  # fmt: skip
+
+
+def test_plan_server_missing_vars() -> None:
+    plan = policy.plan_server(dump(with_templates()), "prod-host", ["wp", "nginx"], {})
+    assert plan.use == ("wp", "nginx")
+    assert plan.skipped == ()
+    assert plan.missing_vars == ("project_dir",)  # nginx_log has a template default
+
+
+def test_plan_server_given_and_host_vars_are_not_missing() -> None:
+    d = with_templates()
+    d["hosts"]["prod-host"]["vars"] = {"project_dir": "/srv/h"}
+    assert policy.plan_server(dump(d), "prod-host", ["wp"], {}).missing_vars == ()
+    plan = policy.plan_server(dump(with_templates()), "prod-host", ["wp"], {"project_dir": "/x"})
+    assert plan.missing_vars == ()
+    plan = policy.plan_server(
+        dump(with_templates()), "new-host", ["wp"], {}, new_host_vars={"project_dir": "/y"}
+    )
+    assert plan.missing_vars == ()
+
+
+def test_plan_server_skips_host_templates() -> None:
+    d = with_templates()
+    d["hosts"]["prod-host"]["use"] = ["nginx"]
+    plan = policy.plan_server(dump(d), "prod-host", ["wp", "nginx"], {})
+    assert plan.use == ("wp",)
+    assert plan.skipped == ("nginx",)
+
+
+@pytest.mark.parametrize(
+    ("use", "given"), [(["nope"], {}), (["wp"], {"unused": "1"}), (["nginx"], {"project_dir": "x"})]
+)
+def test_plan_server_rejects_unknown_template_and_unused_var(
+    use: list[str], given: dict[str, str]
+) -> None:
+    with pytest.raises(PolicyInvalidError):
+        policy.plan_server(dump(with_templates()), "prod-host", use, given)
+
+
+def test_describe_policy_shape() -> None:
+    d = with_templates()
+    d["hosts"]["prod-host"]["use"] = ["nginx"]
+    d["hosts"]["prod-host"]["description"] = "Prod box"
+    out = policy.describe_policy(dump(d))
+    assert out["hosts"] == {"prod-host": {"description": "Prod box", "use": ["nginx"]}}
+    assert out["templates"]["wp"] == {
+        "description": "WordPress", "needs": ["project_dir"], "defaults": [], "lists": []
+    }  # fmt: skip
+    assert out["templates"]["nginx"]["defaults"] == ["nginx_log"]
+    assert out["templates"]["nginx"]["needs"] == []
+    assert out["projects"] == ["prod"]
+
+
+def test_describe_policy_never_shows_alias() -> None:
+    assert "prod-debug" not in json.dumps(policy.describe_policy(dump(with_templates())))
+
+
+def test_describe_policy_rejects_invalid() -> None:
+    with pytest.raises(PolicyInvalidError):
+        policy.describe_policy(b"{}")
+
+
+def test_plan_server_template_default_is_not_shared() -> None:
+    d = with_templates()
+    d["templates"]["wp"]["actions"]["debug_tail"]["args"] = ["-n", "5", "--", "${nginx_log}"]
+    plan = policy.plan_server(dump(d), "prod-host", ["wp", "nginx"], {})
+    assert plan.missing_vars == ("nginx_log",)  # nginx's default is not visible to wp
+
+
+def list_template() -> dict[str, Any]:
+    d = with_templates()
+    d["templates"]["docker"] = {
+        "actions": {
+            "logs": {
+                "description": "Container logs",
+                "risk": "read-only",
+                "executable": "/usr/bin/docker",
+                "args": ["logs", "{c}"],
+                "parameters": {"c": {"type": "enum", "values": "$containers"}},
+            }
+        }
+    }
+    return d
+
+
+def test_plan_server_reports_list_vars() -> None:
+    plan = policy.plan_server(dump(list_template()), "prod-host", ["docker", "wp"], {})
+    assert plan.missing_vars == ("containers", "project_dir")
+    assert plan.list_vars == ("containers",)
+
+
+def test_describe_policy_marks_list_vars() -> None:
+    out = policy.describe_policy(dump(list_template()))
+    assert out["templates"]["docker"]["lists"] == ["containers"]
+    assert out["templates"]["wp"]["lists"] == []

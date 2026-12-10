@@ -431,6 +431,14 @@ HUMAN_ONLY = [
     "echo '{}' > ~/.claude/settings.json",
     "cp x .claude/settings.local.json",
     'python3 -c \'open("/home/u/.config/wayguard/policy.json", "w")\'',
+    "wayguard-mcp add-server site --alias x",
+    "uv run wayguard-mcp add-server site",
+    "wayguard-mcp add-server --describe site",
+    "wayguard-mcp add-server site --describe",
+    "wayguard-mcp add-server --describe --describe x",
+    "bash -c 'wayguard-mcp add-server site'",
+    "python -m wayguard add-server site",
+    "wayguard-mcp add-server --describe; wayguard-mcp add-server x",
 ]
 HUMAN_OK = [
     "wayguard-mcp proposals list --all",
@@ -441,6 +449,10 @@ HUMAN_OK = [
     "wayguard-mcp audit tail",
     "wayguard-mcp doctor",
     "echo approve init prune",
+    "wayguard-mcp add-server --describe",
+    "uv run wayguard-mcp add-server --describe",
+    "python -m wayguard add-server --describe",
+    "wayguard-mcp add-server --describe | head -50",
 ]
 
 
